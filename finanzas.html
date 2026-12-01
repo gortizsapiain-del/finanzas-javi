@@ -454,7 +454,7 @@ auth.onAuthStateChanged(user=>{
     document.getElementById("userInfo").style.display="flex";
     document.getElementById("btnAgregar").style.display="";
     document.getElementById("userAvatar").src=user.photoURL||"";
-    escucharDatos();suscribirSL();suscribirCompartido();
+    escucharDatos();suscribirSL();suscribirCompartido();refrescarUF();
   }else{
     if(unsubscribeData){unsubscribeData();unsubscribeData=null;}
     data=[];
@@ -574,7 +574,9 @@ const SALDO_INICIAL_CC=59737;
 /* ── APORTE FIJO DE JAVI ──
    El fijo de gastos (120.000) cubre luz, agua, gas, internet y gastos comunes de depto y oficina.
    Por eso esas categorías, aunque se paguen con TC o CC, son 100% Gonzalo. */
-const JAVI_DIV_DEPTO_MES=374000,JAVI_DIV_OFIC_MES=296500,JAVI_GASTOS_FIJOS_MES=120000;
+const JAVI_GASTOS_FIJOS_MES=120000;
+/* Dividendos: se calculan con la UF del día (cuota en UF × valor UF). Respaldo en CLP si no hay dato en UF. */
+const DIV_CLP_DEFAULT={depto:748000,oficina:593000};
 const CATS_CUBIERTAS_FIJO_JAVI=["gastos_comunes_depto","gastos_comunes_oficina","gastos_depto"];
 /* ── CIERRE DE MESES ──
    Todo lo facturado hasta MES_CIERRE se considera pagado (TC, créditos, dividendos),
@@ -688,7 +690,7 @@ function ultimoMontoHip(tipo,hastaMes){const d=docsHip(tipo).filter(x=>!esOutlie
 function pendientesHip(tipo,hastaMes){
   const res=[];if(!docsHip(tipo).length)return res;
   let m=HIP_INICIO_CONTROL;
-  while(m<=hastaMes){if(!hipPagadoMes(tipo,m)){const r=cuotaHipMes(tipo,m);res.push({mes:m,doc:r,monto:r?montoDoc(r):ultimoMontoHip(tipo,m)});}m=mesFacDeCuota(m,1);}
+  while(m<=hastaMes){if(!hipPagadoMes(tipo,m)){const r=cuotaHipMes(tipo,m);res.push({mes:m,doc:r,monto:dividendoMes(tipo,m)});}m=mesFacDeCuota(m,1);}
   return res;
 }
 function duplicadosHip(){
@@ -713,6 +715,46 @@ async function limpiarDuplicadosHip(e){
   }catch(err){mostrarToast("❌ Error: "+err.message);}
 }
 function hipDelMes(tipo,mesStr){return data.filter(t=>t.cuenta==="creditos"&&t.cat==="credito_hipotecario"&&(t.mes_facturacion||t.fecha.slice(0,7))===mesStr&&tipoHipotecario(t)===tipo);}
+/* ── DIVIDENDOS EN UF ── */
+function fmtUF(n){return Number(n).toLocaleString("es-CL",{maximumFractionDigits:4})+" UF";}
+function fmtValorUF(v){return"$"+Number(v).toLocaleString("es-CL",{minimumFractionDigits:2,maximumFractionDigits:2});}
+function ufHip(tipo){
+  const docs=docsHip(tipo).filter(d=>!esOutlierHip(tipo,montoDoc(d))).sort((a,b)=>(b.mes_facturacion||b.fecha).localeCompare(a.mes_facturacion||a.fecha));
+  const conUF=docs.find(d=>Number(d.monto_uf)>0);if(conUF)return Number(conUF.monto_uf);
+  const conValor=docs.find(d=>Number(d.valor_uf)>0);if(conValor)return Math.round(montoDoc(conValor)/conValor.valor_uf*10000)/10000;
+  return null;
+}
+function montoHipVigente(tipo){const uf=ufHip(tipo);return(uf&&valorUF)?Math.round(uf*valorUF):null;}
+/* Monto del dividendo de un mes: pagado o cerrado = lo registrado; pendiente = UF de hoy */
+function dividendoMes(tipo,mesStr){
+  const r=cuotaHipMes(tipo,mesStr);
+  if(r&&(r.pagado_automatico===true||mesCerrado(mesStr,"hip_"+tipo)))return montoDoc(r);
+  const v=montoHipVigente(tipo);if(v)return v;
+  if(r)return montoDoc(r);
+  return docsHip(tipo).length?(ultimoMontoHip(tipo,mesStr)||DIV_CLP_DEFAULT[tipo]):DIV_CLP_DEFAULT[tipo];
+}
+function javiDivMes(tipo,mesStr){return Math.round(dividendoMes(tipo,mesStr)/2);}
+function montosCredito(t){
+  if(t.cat==="credito_hipotecario"){const tipo=tipoHipotecario(t);const ref=t.mes_facturacion||t.fecha.slice(0,7);const r=cuotaHipMes(tipo,ref);if(r&&r.id===t.id){const tot=dividendoMes(tipo,ref);const g=Math.round(tot/2);return{total:tot,g,j:tot-g};}}
+  return{total:t.monto_total||t.monto,g:t.monto,j:t.monto_javi||0};
+}
+async function configurarUFHip(e){
+  if(e)e.stopPropagation();
+  const v=await cargarValorUF();
+  for(const tipo of ["depto","oficina"]){
+    if(!docsHip(tipo).length)continue;
+    const h=HIP_TIPOS[tipo];const actual=ufHip(tipo);
+    const r=prompt(`${h.icon} ${h.label}\n\nCuota del dividendo en UF (actual: ${actual?fmtUF(actual):"sin dato"})\nUF hoy: ${v?fmtValorUF(v):"sin dato"}\n\nDéjalo vacío para no cambiar.`,actual?String(actual).replace(".",","):"");
+    if(r===null)return;if(!r.trim())continue;
+    const t=r.trim();const uf=parseFloat(t.includes(",")?t.replace(/\./g,"").replace(",","."):t);
+    if(!(uf>0)){mostrarToast("⚠️ Valor UF inválido");return;}
+    let objetivo=docsHip(tipo).filter(d=>d.pagado_automatico!==true&&!mesCerrado(d.mes_facturacion||d.fecha.slice(0,7),"hip_"+tipo));
+    if(!objetivo.length)objetivo=docsHip(tipo).sort((a,b)=>(b.mes_facturacion||b.fecha).localeCompare(a.mes_facturacion||a.fecha)).slice(0,1);
+    try{for(let i=0;i<objetivo.length;i+=450){const lote=db.batch();objetivo.slice(i,i+450).forEach(d=>lote.update(colUsuario().doc(d.id),{monto_uf:uf}));await lote.commit();}}
+    catch(err){mostrarToast("❌ Error: "+err.message);return;}
+  }
+  mostrarToast("✅ Cuotas en UF actualizadas");
+}
 function onFechaChange(){if(editandoId)return;if(document.getElementById("fCuenta").value==="tc"){initMesFacPicker(mesFacturacionTC(document.getElementById("fFecha").value));actualizarPreviewCuotas();}}
 function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function delMes(lista){return lista.filter(t=>{const ref=((t.cuenta==="tc"||t.cuenta==="creditos")&&t.mes_facturacion)?t.mes_facturacion+"-01":t.fecha;const d=fechaLocal(ref);return d.getMonth()===mes&&d.getFullYear()===anio;});}
@@ -819,7 +861,7 @@ function renderResumen(){
   const deudaGonzalo=Math.max(0,tcGonzaloParaTotal+creditosGonzaloNeto);
   const deudaJavi=Math.max(0,tcJaviParaTotal+creditosJaviNeto);
   const mesLabel=MESES[m]+" "+a;
-  const JAVI_DIV_DEPTO=JAVI_DIV_DEPTO_MES,JAVI_DIV_OFIC=JAVI_DIV_OFIC_MES,JAVI_GASTOS_FIJOS=JAVI_GASTOS_FIJOS_MES;
+  const JAVI_DIV_DEPTO=javiDivMes("depto",mesStr),JAVI_DIV_OFIC=javiDivMes("oficina",mesStr),JAVI_GASTOS_FIJOS=JAVI_GASTOS_FIJOS_MES;
   const arriendoRegistrado=arriendoM.reduce((s,t)=>s+(t.monto_javi||0),0);
   const JAVI_ARRIENDO=arriendoRegistrado>0?-arriendoRegistrado:0;
   const JAVI_DEUDA_FIJA=JAVI_DIV_DEPTO+JAVI_DIV_OFIC+JAVI_GASTOS_FIJOS+JAVI_ARRIENDO;
@@ -1175,18 +1217,22 @@ function renderCreditos(){
   const arriendo=gm.filter(t=>t.cat==="arriendo_oficina");
   const repsHip=new Set(["depto","oficina"].map(k=>cuotaHipMes(k,`${anio}-${String(mes+1).padStart(2,'0')}`)).filter(Boolean).map(d=>d.id));
   const noArriendo=gm.filter(t=>t.cat!=="arriendo_oficina"&&(t.cat!=="credito_hipotecario"||repsHip.has(t.id)));
-  const totalMes=noArriendo.reduce((s,t)=>s+(t.monto_total||t.monto),0);
+  const totalMes=noArriendo.reduce((s,t)=>s+montosCredito(t).total,0);
   const totalArriendo=arriendo.reduce((s,t)=>s+(t.monto_total||t.monto),0);
   const arriendoGonzalo=arriendo.reduce((s,t)=>s+t.monto,0),arriendoJavi=arriendo.reduce((s,t)=>s+(t.monto_javi||0),0);
-  const gonzaloTotalCreditos=noArriendo.reduce((s,t)=>s+t.monto,0),javiTotalCreditos=noArriendo.reduce((s,t)=>s+(t.monto_javi||0),0);
+  const gonzaloTotalCreditos=noArriendo.reduce((s,t)=>s+montosCredito(t).g,0),javiTotalCreditos=noArriendo.reduce((s,t)=>s+montosCredito(t).j,0);
   const costoNetoGonzalo=gonzaloTotalCreditos-arriendoGonzalo,costoNetoJavi=javiTotalCreditos-arriendoJavi;
   const hoyStrC=`${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,"0")}`;
   const esMesActualCreditos=mesVisto===hoyStrC;
-  const categorias=CATS_CREDITOS.filter(id=>id!=="arriendo_oficina").map(id=>{const items=gm.filter(t=>t.cat===id);const total=items.filter(t=>t.cat!=="credito_hipotecario"||repsHip.has(t.id)).reduce((s,t)=>s+(t.monto_total||t.monto),0);return{id,cat:CATS[id],total,items};}).filter(x=>x.total>0||(x.id==="credito_hipotecario"&&x.items.length>0));
+  const categorias=CATS_CREDITOS.filter(id=>id!=="arriendo_oficina").map(id=>{const items=gm.filter(t=>t.cat===id);const total=items.filter(t=>t.cat!=="credito_hipotecario"||repsHip.has(t.id)).reduce((s,t)=>s+montosCredito(t).total,0);return{id,cat:CATS[id],total,items};}).filter(x=>x.total>0||(x.id==="credito_hipotecario"&&x.items.length>0));
   const hastaElMes=todos.filter(t=>{const ref=t.mes_facturacion?t.mes_facturacion+"-01":t.fecha;const d=fechaLocal(ref);return t.cat!=="arriendo_oficina"&&((d.getFullYear()<anio)||(d.getFullYear()===anio&&d.getMonth()<=mes));});
   const acumuladoTotal=hastaElMes.reduce((s,t)=>s+(t.monto_total||t.monto),0);
+  const ufInfo=["depto","oficina"].filter(k=>docsHip(k).length).map(k=>{const u=ufHip(k);const v=montoHipVigente(k);return`<span style="white-space:nowrap">${HIP_TIPOS[k].icon} ${HIP_TIPOS[k].corto}: ${u?fmtUF(u)+(v?" → <b>"+mxn(v)+"</b>":""):"<span style='color:var(--red)'>sin UF</span>"}</span>`;}).join(" · ");
   let html=`
-
+    <div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <div style="min-width:0;font-size:12px;color:#1D4ED8;text-align:justify"><b>UF hoy: ${valorUF?fmtValorUF(valorUF):"cargando…"}</b>${ufInfo?" · "+ufInfo:""}</div>
+      ${ufInfo?`<button onclick="configurarUFHip(event)" style="flex-shrink:0;padding:6px 10px;border-radius:9px;font-size:11px;font-weight:700;cursor:pointer;border:1px solid #93C5FD;background:#fff;color:#1D4ED8;font-family:inherit;white-space:nowrap">⚙️ Ajustar UF</button>`:''}
+    </div>
     <div class="grid-auto">
       <div style="background:#FFFBEB;border:1px solid #FED7AA;border-radius:12px;padding:14px"><div style="font-size:10px;color:var(--gold);font-weight:700;text-transform:uppercase;margin-bottom:4px">Total créditos</div><div class="mono" style="font-size:17px;font-weight:700;font-family:'DM Mono',monospace;color:var(--gold)">${mxn(totalMes)}</div></div>
       <div style="background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:14px"><div style="font-size:10px;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:4px">Gonzalo neto</div><div class="mono" style="font-size:17px;font-weight:700;font-family:'DM Mono',monospace">${mxn(costoNetoGonzalo)}</div></div>
@@ -1250,7 +1296,7 @@ function renderCreditos(){
           ${id==="credito_hipotecario"&&duplicadosHip().length?`<button onclick="limpiarDuplicadosHip(event)" style="padding:9px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid #FECACA;background:#FEF2F2;color:#B91C1C;font-family:inherit">🧹 Eliminar ${duplicadosHip().length} cuota(s) duplicada(s)</button>`:''}
           ${items.length?items.sort((a,b)=>b.fecha.localeCompare(a.fecha)).map(t=>{
             const fecha=fechaLocal(t.fecha).toLocaleDateString("es-CL",{day:"numeric",month:"short"});
-            const tieneJavi=(t.monto_javi||0)>0;const montoMostrar=t.monto_total||t.monto;
+            const tieneJavi=(t.monto_javi||0)>0;const mc=montosCredito(t);const montoMostrar=mc.total;const ajusteUF=t.cat==="credito_hipotecario"&&mc.total!==(t.monto_total||t.monto);
             const pagosJavi=data.filter(x=>x.cuenta==="cc"&&x.cat==="pago_javi_credito"&&x.credito_ref===t.id);
             const totalPagadoJavi=pagosJavi.reduce((s,x)=>s+(x.monto||0),0);
             const saldoJavi=Math.max(0,(t.monto_javi||0)-totalPagadoJavi);
@@ -1264,7 +1310,7 @@ function renderCreditos(){
                     ${t.cuota_actual&&t.cuotas_total?`<span style="background:#EFF6FF;border:1px solid #BFDBFE;color:#1D4ED8;font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px">Cuota ${t.cuota_actual}/${t.cuotas_total}</span>`:''}
                     ${t.cat==="credito_hipotecario"&&!repsHip.has(t.id)?`<span style="background:#FEF2F2;border:1px solid #FECACA;color:#B91C1C;font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px">⚠️ Duplicado</span>`:''}
                     ${t.cat==="credito_hipotecario"?`<span style="background:${HIP_TIPOS[tipoHipotecario(t)].color}18;border:1px solid ${HIP_TIPOS[tipoHipotecario(t)].color}60;color:${HIP_TIPOS[tipoHipotecario(t)].color};font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px">${HIP_TIPOS[tipoHipotecario(t)].icon} ${HIP_TIPOS[tipoHipotecario(t)].corto}</span>`:''}
-                    ${t.monto_uf?`<span style="color:var(--blue);font-weight:700">${t.monto_uf} UF</span>`:''}
+                    ${t.monto_uf?`<span style="color:var(--blue);font-weight:700">${fmtUF(t.monto_uf)}</span>`:''}${ajusteUF?`<span style="background:#EFF6FF;border:1px solid #BFDBFE;color:#1D4ED8;font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px">UF hoy (antes ${mxn(t.monto_total||t.monto)})</span>`:''}
                     ${tieneJavi?`<span style="color:var(--muted)">G:${mxn(t.monto)}</span><span style="color:var(--dim)">J:${mxn(t.monto_javi)}</span>`:''}
                   </div>
                 </div>
@@ -1616,7 +1662,7 @@ function actualizarOpcionesCat(cuenta){
 function onCatChange(){
   const cat=document.getElementById("fCat").value,cuenta=document.getElementById("fCuenta").value;
   document.getElementById("fieldHipTipo").style.display=(cuenta==="creditos"&&cat==="credito_hipotecario")?"":"none";
-  if(cuenta==="creditos"&&cat==="credito_hipotecario"){mostrarCampoUF(true);cargarValorUF().then(v=>{document.getElementById("valorUFLabel").textContent="$"+Math.round(v).toLocaleString('es-CL');});}
+  if(cuenta==="creditos"&&cat==="credito_hipotecario"){mostrarCampoUF(true);cargarValorUF().then(v=>{document.getElementById("valorUFLabel").textContent=v?fmtValorUF(v):"sin dato";});}
   else mostrarCampoUF(false);
   if(cuenta==="cc"&&cat==="pago_tc"&&modalTipo==="gasto"){
     document.getElementById("fieldMesPagoTC").style.display="";const hoy=new Date();hoy.setMonth(hoy.getMonth()-1);mesPagoTCAnio=hoy.getFullYear();mesPagoTCMes=hoy.getMonth();renderMesPagoTCGrid();
@@ -1959,9 +2005,26 @@ function importarJSON(e){
 
 /* ── TOAST / UF ── */
 function mostrarToast(msg){clearTimeout(toastTimer);let t=document.getElementById("toast");if(!t){t=document.createElement("div");t.id="toast";t.className="toast";document.body.appendChild(t);}t.textContent=msg;t.style.display="block";toastTimer=setTimeout(()=>{t.style.display="none";},2400);}
-async function cargarValorUF(){if(valorUF)return valorUF;try{const hoy=new Date();const dd=String(hoy.getDate()).padStart(2,'0');const mm=String(hoy.getMonth()+1).padStart(2,'0');const yyyy=hoy.getFullYear();const res=await fetch(`https://mindicador.cl/api/uf/${dd}-${mm}-${yyyy}`);const json=await res.json();valorUF=json.serie[0].valor;}catch(e){valorUF=38500;}return valorUF;}
+let valorUFFecha=null;
+async function cargarValorUF(){
+  const hoy=fechaHoyLocal();
+  if(valorUF&&valorUFFecha===hoy)return valorUF;
+  let cache=null;try{cache=JSON.parse(localStorage.getItem("uf_cache")||"null");}catch(e){}
+  if(cache&&cache.fecha===hoy&&cache.valor>0){valorUF=cache.valor;valorUFFecha=hoy;return valorUF;}
+  try{
+    const[y,m,d]=hoy.split("-");
+    let json=await (await fetch(`https://mindicador.cl/api/uf/${d}-${m}-${y}`)).json();
+    let v=json&&json.serie&&json.serie[0]&&json.serie[0].valor;
+    if(!v){json=await (await fetch("https://mindicador.cl/api/uf")).json();v=json&&json.serie&&json.serie[0]&&json.serie[0].valor;}
+    if(v>0){valorUF=v;valorUFFecha=hoy;try{localStorage.setItem("uf_cache",JSON.stringify({fecha:hoy,valor:v}));}catch(e){}return valorUF;}
+  }catch(e){}
+  if(cache&&cache.valor>0){valorUF=cache.valor;return valorUF;}
+  return valorUF;
+}
+function refrescarUF(){const antes=valorUF;cargarValorUF().then(v=>{if(v&&v!==antes&&currentUser)render();});}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&currentUser)refrescarUF();});
 function mostrarCampoUF(mostrar){document.getElementById("fieldUF").style.display=mostrar?"":"none";document.getElementById("labelMonto").textContent=mostrar?"Monto (CLP, calculado)":"Monto (CLP)";if(!mostrar){document.getElementById("fMontoUF").value="";document.getElementById("ufPreviewCLP").textContent="";}}
-async function convertirUFaCLP(){const uf=parseFloat(document.getElementById("fMontoUF").value)||0;if(uf<=0){document.getElementById("fMonto").value="";document.getElementById("ufPreviewCLP").textContent="";return;}const vuf=await cargarValorUF();const clp=Math.round(uf*vuf);document.getElementById("fMonto").value=clp;document.getElementById("ufPreviewCLP").textContent=`${uf} UF × $${Math.round(vuf).toLocaleString('es-CL')} = ${mxn(clp)}`;actualizarPreviewCuotas();}
+async function convertirUFaCLP(){const uf=parseFloat(document.getElementById("fMontoUF").value)||0;if(uf<=0){document.getElementById("fMonto").value="";document.getElementById("ufPreviewCLP").textContent="";return;}const vuf=await cargarValorUF();if(!vuf){document.getElementById("ufPreviewCLP").textContent="No se pudo obtener la UF de hoy";return;}const clp=Math.round(uf*vuf);document.getElementById("fMonto").value=clp;document.getElementById("ufPreviewCLP").textContent=`${uf} UF × $${Math.round(vuf).toLocaleString('es-CL')} = ${mxn(clp)}`;actualizarPreviewCuotas();}
 
 
 /* ── GASTOS FIJOS ── */
@@ -1971,9 +2034,11 @@ function renderGastosFijos(){
   var now=new Date();
   var esMesActual=mesStr===(now.getFullYear()+"-"+String(now.getMonth()+1).padStart(2,"0"));
   var TOTAL_BASICOS=290000; // GC Depto + GC Oficina + Internet + Gas + Luz + Agua (referencial)
+  var divDep=dividendoMes("depto",mesStr),divOf=dividendoMes("oficina",mesStr),jDep=javiDivMes("depto",mesStr),jOf=javiDivMes("oficina",mesStr);
+  var notaUF=function(tipo){var u=ufHip(tipo);return u&&valorUF?("Gonzalo 50% &middot; Javi 50% &middot; "+fmtUF(u)+" × "+fmtValorUF(valorUF)):null;};
   var ITEMS=[
-    {label:"Dividendo Depto",icon:"🏠",total:748000,javi:JAVI_DIV_DEPTO_MES,gonzalo:748000-JAVI_DIV_DEPTO_MES,pct_j:"50%",pct_g:"50%",es_ingreso:false},
-    {label:"Dividendo Oficina",icon:"🏢",total:593000,javi:JAVI_DIV_OFIC_MES,gonzalo:593000-JAVI_DIV_OFIC_MES,pct_j:"50%",pct_g:"50%",es_ingreso:false},
+    {label:"Dividendo Depto",icon:"🏠",total:divDep,javi:jDep,gonzalo:divDep-jDep,pct_j:"50%",pct_g:"50%",nota:notaUF("depto"),es_ingreso:false},
+    {label:"Dividendo Oficina",icon:"🏢",total:divOf,javi:jOf,gonzalo:divOf-jOf,pct_j:"50%",pct_g:"50%",nota:notaUF("oficina"),es_ingreso:false},
     {label:"Gastos básicos y comunes",icon:"💡",total:TOTAL_BASICOS,javi:JAVI_GASTOS_FIJOS_MES,gonzalo:TOTAL_BASICOS-JAVI_GASTOS_FIJOS_MES,nota:"GC Depto · GC Oficina · Internet · Gas · Luz · Agua — Javi aporta un fijo, el resto lo pagas tú",es_ingreso:false},
     {label:"Arriendo recibido (resta)",icon:"💰",total:-590000,javi:-295000,gonzalo:-295000,pct_j:"50%",pct_g:"50%",es_ingreso:true},
   ];
@@ -2075,17 +2140,20 @@ async function pagoHipotecario(tipo,e){
   const montoTotal=item.monto;
   const mesLbl=MESES[parseInt(item.mes.slice(5,7))-1]+" "+item.mes.slice(0,4);
   const resto=pend.slice(1);
-  if(!confirm(`¿Registrar pago de ${h.icon} ${h.label}?\n\nMes: ${mesLbl}\nMonto: ${mxn(montoTotal)}\nGonzalo: ${mxn(Math.round(montoTotal/2))} · Javi: ${mxn(montoTotal-Math.round(montoTotal/2))}${resto.length?`\n\nQuedará pendiente: ${resto.map(p=>mesCorto(p.mes)+' '+mxn(p.monto)).join(' + ')}`:''}\n\n🏦 Se descuenta de Cuenta Corriente`))return;
+  if(!confirm(`¿Registrar pago de ${h.icon} ${h.label}?\n\nMes: ${mesLbl}\nMonto: ${mxn(montoTotal)}${ufHip(tipo)&&valorUF?` (${fmtUF(ufHip(tipo))} × ${fmtValorUF(valorUF)})`:''}\nGonzalo: ${mxn(Math.round(montoTotal/2))} · Javi: ${mxn(montoTotal-Math.round(montoTotal/2))}${resto.length?`\n\nQuedará pendiente: ${resto.map(p=>mesCorto(p.mes)+' '+mxn(p.monto)).join(' + ')}`:''}\n\n🏦 Se descuenta de Cuenta Corriente`))return;
   const fechaHoy=fechaHoyLocal();
   try{
     let credId;
+    const gPag=Math.round(montoTotal/2),ufT=ufHip(tipo);
+    const extraUF=(ufT&&valorUF)?{monto_uf:ufT,valor_uf:valorUF}:{};
     if(item.doc){
-      await colUsuario().doc(item.doc.id).update({pagado_automatico:true,hip_tipo:tipo});
+      const upd={pagado_automatico:true,hip_tipo:tipo,monto:gPag,monto_javi:montoTotal-gPag,monto_total:montoTotal,...extraUF};
+      await colUsuario().doc(item.doc.id).update(upd);
+      if((item.doc.monto_javi||0)>0)await sincronizarConJavi(item.doc.id,{...item.doc,...upd},montoTotal-gPag);
       credId=item.doc.id;
     }else{
       const ultima=docsHip(tipo).filter(d=>!esOutlierHip(tipo,montoDoc(d))).sort((a,b)=>(b.mes_facturacion||b.fecha).localeCompare(a.mes_facturacion||a.fecha))[0];
-      const nueva={cuenta:"creditos",tipo:"gasto",cat:"credito_hipotecario",hip_tipo:tipo,desc:(ultima&&ultima.desc)||("Dividendo "+h.corto),monto:Math.round(montoTotal/2),monto_javi:montoTotal-Math.round(montoTotal/2),monto_total:montoTotal,fecha:fechaHoy,mes_facturacion:item.mes,pagado_automatico:true};
-      if(ultima&&ultima.monto_uf)nueva.monto_uf=ultima.monto_uf;
+      const nueva={cuenta:"creditos",tipo:"gasto",cat:"credito_hipotecario",hip_tipo:tipo,desc:(ultima&&ultima.desc)||("Dividendo "+h.corto),monto:Math.round(montoTotal/2),monto_javi:montoTotal-Math.round(montoTotal/2),monto_total:montoTotal,fecha:fechaHoy,mes_facturacion:item.mes,pagado_automatico:true,...extraUF};
       const ref=await colUsuario().add(nueva);credId=ref.id;
     }
     await colUsuario().add({cuenta:"cc",tipo:"gasto",cat:"pago_tc",hip_tipo:tipo,desc:"Pago Dividendo "+h.corto+" — "+mesLbl,monto:montoTotal,monto_total:montoTotal,fecha:fechaHoy,mes_facturacion:item.mes,credito_cc_ref:credId});
@@ -2248,7 +2316,7 @@ function renderPagos(){
 
   // ── SECCIÓN 3: Deuda de Javi ──
   const arriendoJaviP=data.filter(t=>t.cuenta==="creditos"&&t.cat==="arriendo_oficina"&&((t.mes_facturacion||t.fecha.slice(0,7))===mesVisto)).reduce((s,t)=>s+(t.monto_javi||0),0);
-  const JAVI_DEUDA_FIJA_P=JAVI_DIV_DEPTO_MES+JAVI_DIV_OFIC_MES+JAVI_GASTOS_FIJOS_MES-(arriendoJaviP>0?arriendoJaviP:0);
+  const JAVI_DEUDA_FIJA_P=javiDivMes("depto",mesVisto)+javiDivMes("oficina",mesVisto)+JAVI_GASTOS_FIJOS_MES-(arriendoJaviP>0?arriendoJaviP:0);
   const pagosAJaviMesP=data.filter(t=>{if(t.cat!=="pago_javi")return false;const ref=t.mes_facturacion?t.mes_facturacion:t.fecha?(t.fecha).slice(0,7):"";return ref===mesVisto;});
   const totalPagosJaviP=pagosAJaviMesP.reduce((s,t)=>s+(t.monto||0),0);
   const pagosDirectosJaviP=dataCompartidoJavi.filter(t=>{const ref=t.mes_facturacion||(t.fecha||"").slice(0,7);return ref===mesVisto;});
