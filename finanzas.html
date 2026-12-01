@@ -335,7 +335,8 @@ body{background:var(--bg);color:var(--text);font-family:'DM Sans',sans-serif;min
       <div id="ufPreviewCLP" style="font-size:12px;color:var(--dim);margin-top:4px;text-align:right"></div>
     </div>
     <div class="field"><label id="labelMonto">Monto (CLP)</label>
-      <input id="fMonto" type="text" placeholder="0" oninput="formatearMonto(this);actualizarPreviewCuotas();calcularCuotaMensual()"/>
+      <input id="fMonto" type="text" placeholder="0" oninput="formatearMonto(this);actualizarPreviewCuotas();calcularCuotaMensual();actualizarPreviewUSD()"/>
+      <div id="usdPreviewCLP" style="display:none;font-size:12px;color:var(--blue);margin-top:4px;text-align:right"></div>
     </div>
     <div id="pagoTCBanner" style="display:none" class="pago-tc-banner">
       <div style="font-size:10px;color:#15803D;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:6px">💳 Detalle del pago TC</div>
@@ -618,6 +619,13 @@ function aplicarMoneda(){
   document.getElementById("labelMonto").textContent=esUSD?"Monto (US$)":"Monto (CLP)";
   inp.placeholder=esUSD?"0,00":"0";inp.setAttribute("inputmode",esUSD?"decimal":"numeric");
   if(document.getElementById("fCuenta").value==="tc")document.getElementById("fieldCuotas").style.display=esUSD?"none":"";
+  if(esUSD)cargarValorDolar().then(actualizarPreviewUSD);else actualizarPreviewUSD();
+}
+function actualizarPreviewUSD(){
+  const el=document.getElementById("usdPreviewCLP");if(!el)return;
+  if(!esUSDModal()){el.style.display="none";return;}
+  const n=leerMonto();el.style.display="";
+  el.textContent=!valorDolar?"Dólar de hoy no disponible":n>0?`≈ ${mxn(usdAClp(n))} CLP (dólar hoy ${fmtDolar(valorDolar)})`:`Dólar hoy ${fmtDolar(valorDolar)}`;
 }
 function totalUSDDeMes(mesStr,tarjeta){return data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto_usd"&&(t.mes_facturacion||t.fecha.slice(0,7))===mesStr&&(!tarjeta||(t.tarjeta||"")===tarjeta)).reduce((s,t)=>s+(t.monto||0),0);}
 function pagadoUSDDeMes(mesStr,tarjeta){return data.filter(t=>t.cuenta==="tc"&&t.tipo==="pago_usd"&&t.mes_facturacion===mesStr&&(!tarjeta||(t.tarjeta||"")===tarjeta)).reduce((s,t)=>s+(t.monto||0),0);}
@@ -627,12 +635,13 @@ async function pagarTarjetaUSD(tarjeta,mesStr){
   if(pendiente<=0){mostrarToast("✅ Sin saldo en dólares pendiente");return;}
   const mesLbl=MESES[parseInt(mesStr.slice(5,7))-1]+" "+mesStr.slice(0,4);
   if(!confirm(`¿Registrar pago en dólares de ${v.icon} ${v.label}?\n\nMes: ${mesLbl}\nMonto: ${usd(pendiente)}`))return;
-  const resp=prompt(`¿Cuántos pesos (CLP) se descontaron de tu Cta. Corriente para pagar ${usd(pendiente)}?\n\nDéjalo vacío si pagaste con dólares de otra cuenta.`,"");
+  const dol=await cargarValorDolar();const sug=dol?Math.round(pendiente*dol):null;
+  const resp=prompt(`¿Cuántos pesos (CLP) se descontaron de tu Cta. Corriente para pagar ${usd(pendiente)}?${sug?`\n\nSugerido con dólar de hoy (${fmtDolar(dol)}): ${mxn(sug)}. Ajústalo al cargo real del banco.`:""}\n\nDéjalo vacío si pagaste con dólares de otra cuenta.`,sug?sug.toLocaleString("es-CL"):"");
   if(resp===null)return;
   const clp=parseInt(String(resp).replace(/\D/g,""))||0;
   const fechaHoy=fechaHoyLocal();
   try{
-    const ref=await colUsuario().add({cuenta:"tc",tipo:"pago_usd",moneda:"USD",cat:"pago_usd",desc:`Pago US$ ${v.label} — ${mesLbl}`,monto:pendiente,fecha:fechaHoy,mes_facturacion:mesStr,tarjeta,...(clp>0?{monto_clp:clp}:{})});
+    const ref=await colUsuario().add({cuenta:"tc",tipo:"pago_usd",moneda:"USD",cat:"pago_usd",desc:`Pago US$ ${v.label} — ${mesLbl}`,monto:pendiente,fecha:fechaHoy,mes_facturacion:mesStr,tarjeta,...(clp>0?{monto_clp:clp,tipo_cambio:Math.round(clp/pendiente*100)/100}:{})});
     if(clp>0)await colUsuario().add({cuenta:"cc",tipo:"gasto",cat:"pago_tc",desc:`Pago US$ ${v.label} — ${mesLbl} (${usd(pendiente)})`,monto:clp,monto_total:clp,fecha:fechaHoy,tc_mes_pagado_usd:mesStr,tarjeta_pagada:tarjeta,usd_pago_ref:ref.id});
     mostrarToast(`✅ ${v.label} US$ pagada — ${usd(pendiente)}${clp>0?" · "+mxn(clp)+" de CC":""}`);
   }catch(err){mostrarToast("❌ Error: "+err.message);}
@@ -655,7 +664,7 @@ function filaTransaccionUSD(t,i){
   return`<div class="expense-row" style="animation-delay:${i*35}ms">
     <div class="expense-icon" style="background:${c.color}22">${c.icon}</div>
     <div style="flex:1;min-width:0"><div class="expense-desc">${esc(t.desc)}${tcBadge}</div><div class="expense-meta">${c.label} · ${fecha}</div></div>
-    <div class="expense-amount" style="color:var(--blue2)">-${usd(t.monto)}</div>
+    <div class="expense-amount" style="color:var(--blue2)">-${usd(t.monto)}${valorDolar?`<div style="font-size:10px;color:var(--dim);font-weight:600">≈ ${mxn(usdAClp(t.monto))}</div>`:""}</div>
     <div style="display:flex;gap:2px;flex-shrink:0"><button class="btn-icon" onclick="abrirModal('${t.id}')">✏️</button><button class="btn-icon" onclick="eliminar('${t.id}')">🗑️</button></div>
   </div>`;
 }
@@ -858,7 +867,8 @@ function renderResumen(){
   const totalGastos=tcTotal+ccGastosReales+creditosTotalNeto;
   const totalGastosGonzalo=tcGonzalo+ccGastosGonzalo+creditosGonzaloNeto;
   const totalGastosJavi=tcJavi+ccGastosJavi+creditosJaviNeto;
-  const deudaGonzalo=Math.max(0,tcGonzaloParaTotal+creditosGonzaloNeto);
+  const usdPendRes=usdPendienteMes(mesStr),usdPendResCLP=usdAClp(usdPendRes)||0;
+  const deudaGonzalo=Math.max(0,tcGonzaloParaTotal+creditosGonzaloNeto+usdPendResCLP);
   const deudaJavi=Math.max(0,tcJaviParaTotal+creditosJaviNeto);
   const mesLabel=MESES[m]+" "+a;
   const JAVI_DIV_DEPTO=javiDivMes("depto",mesStr),JAVI_DIV_OFIC=javiDivMes("oficina",mesStr),JAVI_GASTOS_FIJOS=JAVI_GASTOS_FIJOS_MES;
@@ -883,7 +893,7 @@ function renderResumen(){
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:20px 22px">
       <div style="font-size:11px;color:var(--muted);font-weight:700;letter-spacing:.12em;text-transform:uppercase;margin-bottom:4px">💰 Lo que debo yo — ${mesLabel}</div>
       <div style="font-family:'DM Mono',monospace;font-weight:700;font-size:clamp(26px,8vw,38px);color:var(--text);margin:6px 0 4px;overflow-wrap:anywhere">${mxn(deudaGonzalo)}</div>
-      <div style="font-size:12px;color:var(--dim);margin-bottom:14px">💳 TC ${mxn(tcGonzaloParaTotal)}${creditosGonzaloNeto>0?' · 🏛️ Créditos '+mxn(creditosGonzaloNeto):''}${arriendoTotal>0?' · 🏢 +'+mxn(arriendoGonzalo)+' recibido':''}</div>
+      <div style="font-size:12px;color:var(--dim);margin-bottom:14px">💳 TC ${mxn(tcGonzaloParaTotal)}${usdPendResCLP>0?' · 💵 US$ '+usd(usdPendRes)+' ≈ '+mxn(usdPendResCLP):''}${creditosGonzaloNeto>0?' · 🏛️ Créditos '+mxn(creditosGonzaloNeto):''}${arriendoTotal>0?' · 🏢 +'+mxn(arriendoGonzalo)+' recibido':''}</div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px">
         <div style="background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:10px 12px;min-width:0"><div style="font-size:10px;color:var(--muted);font-weight:700;letter-spacing:.06em;text-transform:uppercase;margin-bottom:4px">Total entre los dos</div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:16px;color:var(--text);overflow-wrap:anywhere">${mxn(deudaTotal)}</div></div>
         <div onclick="document.getElementById('javiDebeDetalle').style.display=document.getElementById('javiDebeDetalle').style.display==='none'?'flex':'none'" style="background:#FFF1F6;border:1px solid #FBCFE8;border-radius:10px;padding:10px 12px;min-width:0;cursor:pointer;user-select:none"><div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:4px"><div style="font-size:10px;color:#BE185D;font-weight:700;letter-spacing:.06em;text-transform:uppercase">Javi debe</div><div style="font-size:11px;color:#BE185D;opacity:.6">▾</div></div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:16px;color:#BE185D;overflow-wrap:anywhere">${mxn(javiTotalCompartido)}</div></div>
@@ -906,6 +916,7 @@ function renderResumen(){
       <div style="display:flex;flex-direction:column;gap:6px">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12px;color:var(--muted)">Total entre los dos</span><span style="font-family:'DM Mono',monospace;font-weight:600;font-size:13px;color:var(--muted);overflow-wrap:anywhere">${mxn(deudaTotal)}</span></div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12px;color:var(--muted)">💳 TC${pagoTCEsteMes?' <span style="background:#DCFCE7;border:1px solid #BBF7D0;color:#15803D;font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px">✓ pagada</span>':''}</span><span style="font-family:'DM Mono',monospace;font-weight:600;font-size:13px;color:${pagoTCEsteMes?'var(--green)':'var(--muted)'};overflow-wrap:anywhere">${pagoTCEsteMes?'$0':mxn(tcParaTotal)}</span></div>
+        ${usdPendResCLP>0?`<div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12px;color:var(--muted)">💵 TC US$ ${usd(usdPendRes)} <span style="font-size:10px;color:var(--dim)">(dólar ${fmtDolar(valorDolar)})</span></span><span style="font-family:'DM Mono',monospace;font-weight:600;font-size:13px;color:var(--muted);overflow-wrap:anywhere">${mxn(usdPendResCLP)}</span></div>`:''}
         ${creditosTotal>0?`<div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12px;color:var(--muted)">🏛️ Créditos</span><span style="font-family:'DM Mono',monospace;font-weight:600;font-size:13px;color:var(--muted);overflow-wrap:anywhere">${mxn(creditosTotal)}</span></div>`:''}
         ${arriendoTotal>0?`<div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12px;color:#15803D">🏢 Arriendo recibido</span><span style="font-family:'DM Mono',monospace;font-weight:600;font-size:13px;color:var(--green);overflow-wrap:anywhere">+${mxn(arriendoTotal)}</span></div>`:''}
         ${totalPagosJavi>0?`<div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12px;color:#BE185D">💚 Pago de Javi</span><span style="font-family:'DM Mono',monospace;font-weight:600;font-size:13px;color:#BE185D;overflow-wrap:anywhere">+${mxn(totalPagosJavi)}</span></div>`:''}
@@ -965,7 +976,7 @@ function renderTC(){
   const pagadoUSDMes=mesCerrado(mesVistoTC)?totalUSDMes:Math.min(totalUSDMes,pagadoUSDDeMes(mesVistoTC,filtroTarjeta==="todas"?null:filtroTarjeta));
   const htmlUSD=usdMes.length?`<div style="background:var(--surface);border:1px solid #BFDBFE;border-radius:14px;overflow:hidden">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--border)">
-        <div style="min-width:0"><div style="font-size:10px;color:var(--blue);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">💵 Compras en dólares</div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:20px;color:var(--blue2);overflow-wrap:anywhere">${usd(totalUSDMes)}</div><div style="font-size:11px;color:var(--dim);margin-top:2px">${usdMes.length} mov. · Pagado ${usd(pagadoUSDMes)} · Pendiente ${usd(Math.max(0,totalUSDMes-pagadoUSDMes))}</div></div>
+        <div style="min-width:0"><div style="font-size:10px;color:var(--blue);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">💵 Compras en dólares</div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:20px;color:var(--blue2);overflow-wrap:anywhere">${usd(totalUSDMes)}</div><div style="font-size:11px;color:var(--dim);margin-top:2px">${usdMes.length} mov. · Pagado ${usd(pagadoUSDMes)} · Pendiente ${usd(Math.max(0,totalUSDMes-pagadoUSDMes))}</div>${valorDolar?`<div style="font-size:11px;color:var(--blue);margin-top:2px;font-weight:600">Pendiente ≈ ${mxn(usdAClp(Math.max(0,totalUSDMes-pagadoUSDMes)))} · dólar hoy ${fmtDolar(valorDolar)}</div>`:""}</div>
         <div style="font-size:30px;flex-shrink:0">💵</div>
       </div>
       <div class="expense-list" style="padding:10px">${usdMes.map((t,i)=>filaTransaccionUSD(t,i)).join("")}</div>
@@ -1619,7 +1630,7 @@ function actualizarModalPorCuenta(cuentaForzada){
   document.getElementById("fieldHipTipo").style.display="none";
   document.getElementById("pagoTCBanner").style.display="none";
   document.getElementById("fieldMesPagoTC").style.display="none";
-  document.getElementById("fieldMoneda").style.display="none";document.getElementById("labelMonto").textContent="Monto (CLP)";
+  document.getElementById("fieldMoneda").style.display="none";document.getElementById("labelMonto").textContent="Monto (CLP)";{const up=document.getElementById("usdPreviewCLP");if(up)up.style.display="none";}
   if(cuenta==="tc"){
     mostrarCampoUF(false);document.getElementById("fieldCuotasCredito").style.display="none";document.getElementById("fieldCuentaAhorro").style.display="none";document.getElementById("fieldTarjeta").style.display="";
     fieldTipo.style.display="none";fieldCat.style.display="";actualizarOpcionesCat("tc");modalTipo="gasto";
@@ -2021,7 +2032,26 @@ async function cargarValorUF(){
   if(cache&&cache.valor>0){valorUF=cache.valor;return valorUF;}
   return valorUF;
 }
-function refrescarUF(){const antes=valorUF;cargarValorUF().then(v=>{if(v&&v!==antes&&currentUser)render();});}
+let valorDolar=null,valorDolarFecha=null;
+async function cargarValorDolar(){
+  const hoy=fechaHoyLocal();
+  if(valorDolar&&valorDolarFecha===hoy)return valorDolar;
+  let cache=null;try{cache=JSON.parse(localStorage.getItem("dolar_cache")||"null");}catch(e){}
+  if(cache&&cache.fecha===hoy&&cache.valor>0){valorDolar=cache.valor;valorDolarFecha=hoy;return valorDolar;}
+  try{
+    const[y,m,d]=hoy.split("-");
+    let json=await (await fetch(`https://mindicador.cl/api/dolar/${d}-${m}-${y}`)).json();
+    let v=json&&json.serie&&json.serie[0]&&json.serie[0].valor;
+    if(!v){json=await (await fetch("https://mindicador.cl/api/dolar")).json();v=json&&json.serie&&json.serie[0]&&json.serie[0].valor;}
+    if(v>0){valorDolar=v;valorDolarFecha=hoy;try{localStorage.setItem("dolar_cache",JSON.stringify({fecha:hoy,valor:v}));}catch(e){}return valorDolar;}
+  }catch(e){}
+  if(cache&&cache.valor>0){valorDolar=cache.valor;return valorDolar;}
+  return valorDolar;
+}
+function fmtDolar(v){return"$"+Number(v).toLocaleString("es-CL",{minimumFractionDigits:2,maximumFractionDigits:2});}
+function usdAClp(n){return valorDolar?Math.round((n||0)*valorDolar):null;}
+function usdPendienteMes(mesStr,tarjeta){if(mesCerrado(mesStr))return 0;return Math.max(0,Math.round((totalUSDDeMes(mesStr,tarjeta)-pagadoUSDDeMes(mesStr,tarjeta))*100)/100);}
+function refrescarUF(){const aUF=valorUF,aUSD=valorDolar;Promise.all([cargarValorUF(),cargarValorDolar()]).then(([u,d])=>{if(currentUser&&((u&&u!==aUF)||(d&&d!==aUSD)))render();});}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&currentUser)refrescarUF();});
 function mostrarCampoUF(mostrar){document.getElementById("fieldUF").style.display=mostrar?"":"none";document.getElementById("labelMonto").textContent=mostrar?"Monto (CLP, calculado)":"Monto (CLP)";if(!mostrar){document.getElementById("fMontoUF").value="";document.getElementById("ufPreviewCLP").textContent="";}}
 async function convertirUFaCLP(){const uf=parseFloat(document.getElementById("fMontoUF").value)||0;if(uf<=0){document.getElementById("fMonto").value="";document.getElementById("ufPreviewCLP").textContent="";return;}const vuf=await cargarValorUF();if(!vuf){document.getElementById("ufPreviewCLP").textContent="No se pudo obtener la UF de hoy";return;}const clp=Math.round(uf*vuf);document.getElementById("fMonto").value=clp;document.getElementById("ufPreviewCLP").textContent=`${uf} UF × $${Math.round(vuf).toLocaleString('es-CL')} = ${mxn(clp)}`;actualizarPreviewCuotas();}
@@ -2238,7 +2268,7 @@ function renderPagos(){
         <div style="min-width:0">
           <div style="font-size:10px;color:var(--blue);font-weight:700;letter-spacing:.06em;text-transform:uppercase">💵 Dólares (US$)</div>
           <div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;color:var(--blue2);margin-top:2px">${usd(usdT)}</div>
-          ${usdPag>0&&usdPend>0?`<div style="font-size:11px;color:var(--dim);margin-top:1px">Pagado ${usd(usdPag)} · Pendiente ${usd(usdPend)}</div>`:''}
+          ${usdPag>0&&usdPend>0?`<div style="font-size:11px;color:var(--dim);margin-top:1px">Pagado ${usd(usdPag)} · Pendiente ${usd(usdPend)}</div>`:''}${usdPend>0&&valorDolar?`<div style="font-size:11px;color:var(--blue);margin-top:1px;font-weight:600">≈ ${mxn(usdAClp(usdPend))} (dólar ${fmtDolar(valorDolar)})</div>`:''}
         </div>
         ${usdPend===0
           ?`<div style="display:flex;align-items:center;gap:6px;flex-shrink:0"><div style="font-size:11px;font-weight:700;color:#15803D;white-space:nowrap">✅ Pagada</div>${usdPag>0?`<button onclick="deshacerPagoUSD('${k}','${mesVisto}')" title="Deshacer pago en dólares" style="padding:5px 8px;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer;border:1px solid var(--border2);background:transparent;color:var(--muted);font-family:inherit;white-space:nowrap">↩️</button>`:''}</div>`
