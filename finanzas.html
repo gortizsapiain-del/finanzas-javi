@@ -346,6 +346,9 @@ body{background:var(--bg);color:var(--text);font-family:'DM Sans',sans-serif;min
       <label>Categoría</label>
       <select id="fCat" onchange="onCatChange()">
         <option value="cuotas_personales">💳 Cuotas Personales</option>
+        <option value="viajes_total">✈️ Viajes Total (50/50)</option>
+        <option value="viaje_javi">🧳 Viaje Javi (100% Javi)</option>
+        <option value="viaje_gonzalo">🎒 Viaje Gonzalo (100% Gonzalo)</option>
         <option value="cuotas_depto">🏠 Cuotas Depto</option>
           <option value="contribuciones">🏛️ Contribuciones</option>
         <option value="dividendo_depto">🏦 Dividendo Depto</option>
@@ -529,6 +532,9 @@ function escucharDatos(){
 }
 
 const CATS={
+  viajes_total:{label:"Viajes Total",icon:"✈️",color:"#0284C7",regla:"50_50",pct_g:0.5,pct_j:0.5},
+  viaje_javi:{label:"Viaje Javi",icon:"🧳",color:"#BE185D",regla:"javi",pct_g:0,pct_j:1},
+  viaje_gonzalo:{label:"Viaje Gonzalo",icon:"🎒",color:"#7C3AED",regla:"gonzalo",pct_g:1,pct_j:0},
   cuotas_personales:{label:"Cuotas Personales",icon:"💳",color:"#8B5CF6",regla:"gonzalo",pct_g:1,pct_j:0},
   cuotas_depto:{label:"Cuotas Depto",icon:"🏠",color:"#3B82F6",regla:"50_50",pct_g:0.5,pct_j:0.5},
   contribuciones:{label:"Contribuciones",icon:"🏛️",color:"#6366F1",regla:"50_50",pct_g:0.5,pct_j:0.5},
@@ -625,6 +631,10 @@ function actualizarPreviewUSD(){
   const el=document.getElementById("usdPreviewCLP");if(!el)return;
   if(!esUSDModal()){el.style.display="none";return;}
   const n=leerMonto();el.style.display="";
+  if(CATS_VIAJE.includes(document.getElementById("fCat").value)){
+    const tc=dolarViajeMes(document.getElementById("fMesFac").value);
+    el.textContent=!tc?"Falta el valor del dólar":n>0?`= ${mxn(Math.round(n*tc))} CLP (dólar del viaje ${fmtDolar(tc)})`:`Dólar del viaje ${fmtDolar(tc)}`;return;
+  }
   el.textContent=!valorDolar?"Dólar de hoy no disponible":n>0?`≈ ${mxn(usdAClp(n))} CLP (dólar hoy ${fmtDolar(valorDolar)})`:`Dólar hoy ${fmtDolar(valorDolar)}`;
 }
 function totalUSDDeMes(mesStr,tarjeta){return data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto_usd"&&(t.mes_facturacion||t.fecha.slice(0,7))===mesStr&&(!tarjeta||(t.tarjeta||"")===tarjeta)).reduce((s,t)=>s+(t.monto||0),0);}
@@ -667,6 +677,125 @@ function filaTransaccionUSD(t,i){
     <div class="expense-amount" style="color:var(--blue2)">-${usd(t.monto)}${valorDolar?`<div style="font-size:10px;color:var(--dim);font-weight:600">≈ ${mxn(usdAClp(t.monto))}</div>`:""}</div>
     <div style="display:flex;gap:2px;flex-shrink:0"><button class="btn-icon" onclick="abrirModal('${t.id}')">✏️</button><button class="btn-icon" onclick="eliminar('${t.id}')">🗑️</button></div>
   </div>`;
+}
+
+/* ── VIAJES Y GASTOS EN DÓLARES ──
+   Los gastos de viaje guardan el monto en US$ y el dólar usado. El monto en pesos se
+   calcula con el dólar de cada mes de facturación y se reparte según la categoría. */
+const CATS_VIAJE=["viajes_total","viaje_javi","viaje_gonzalo"];
+const RE_USD_DESC=/\s*\(US\$([\d.]+,\d{2})\)\s*$/;
+let periodoUSD="todos",catUSDAbierta=null;
+function esViajeUSD(t){return t.cuenta==="tc"&&t.tipo==="gasto"&&t.monto_usd>0;}
+function mesFacDe(t){return t.mes_facturacion||(t.fecha||"").slice(0,7);}
+function mesLargo(m){return MESES[parseInt(m.slice(5,7))-1]+" "+m.slice(0,4);}
+function dolarViajeMes(mesStr){
+  const v=data.filter(t=>esViajeUSD(t)&&t.tipo_cambio>0);
+  const delMismo=v.find(t=>mesFacDe(t)===mesStr);if(delMismo)return delMismo.tipo_cambio;
+  const previo=v.filter(t=>mesFacDe(t)<mesStr).sort((a,b)=>mesFacDe(b).localeCompare(mesFacDe(a)))[0];
+  return previo?previo.tipo_cambio:valorDolar;
+}
+function repartoViaje(cat,usdMonto,dolar){const total=Math.round(usdMonto*dolar),g=Math.round(total*CATS[cat].pct_g);return{total,g,j:total-g};}
+function camposViaje(cat,usdMonto,dolar){const p=repartoViaje(cat,usdMonto,dolar);return{cat,monto_usd:usdMonto,tipo_cambio:dolar,monto:p.g,...(p.j>0?{monto_javi:p.j,monto_total:p.total}:{})};}
+function entradaJaviViaje(t,j){return{fecha:t.mes_facturacion+"-01",cuenta:"gonzalo",cuenta_origen:"tc",tipo:"gasto",cat:t.cat,desc:`${t.desc} (${usd(t.monto_usd)})`,monto:j,from_gonzalo:true,mes_facturacion:t.mes_facturacion};}
+/* Guarda el gasto y la parte de Javi en un solo lote: o cambian los dos o ninguno. */
+function loteViaje(lote,ref,t,esNuevo){
+  const del=firebase.firestore.FieldValue.delete();
+  if(esNuevo)lote.set(ref,t);else lote.update(ref,{...t,moneda:del,...(t.monto_javi>0?{}:{monto_javi:del,monto_total:del})});
+  const refJ=db.collection("compartido_gonzalo").doc(ref.id);
+  if(t.monto_javi>0)lote.set(refJ,entradaJaviViaje(t,t.monto_javi));else lote.delete(refJ);
+}
+async function guardarViajeUSD({desc,usdMonto,fecha,cat,mesFac,tarjeta}){
+  const id=editandoId;
+  if(!dolarViajeMes(mesFac))await cargarValorDolar();
+  const dolar=dolarViajeMes(mesFac);
+  if(!dolar){mostrarToast("⚠️ No hay valor del dólar. Intenta de nuevo con conexión");return;}
+  const t={fecha,cuenta:"tc",tipo:"gasto",tarjeta,desc,mes_facturacion:mesFac,...camposViaje(cat,usdMonto,dolar)};
+  cerrarModal();
+  try{const lote=db.batch();loteViaje(lote,id?colUsuario().doc(id):colUsuario().doc(),t,!id);await lote.commit();mostrarToast(`✅ ${CATS[cat].label}: ${usd(usdMonto)} = ${mxn(t.monto_total||t.monto)}`);}
+  catch(err){mostrarToast("❌ Error al guardar: "+err.message);}
+}
+/* Acepta 1044 · 1.044 · 1.044,50 · 1044.5 */
+function parseDolar(v){v=String(v||"").replace(/[^0-9.,]/g,"");if(v.includes(","))v=v.replace(/\./g,"").replace(",",".");else if(/^\d{1,3}(\.\d{3})+$/.test(v))v=v.replace(/\./g,"");return Math.round((parseFloat(v)||0)*100)/100;}
+function previewDolar(mesStr){
+  const v=parseDolar(document.getElementById("dolar_"+mesStr).value),el=document.getElementById("dolarPrev_"+mesStr);
+  const items=data.filter(t=>esViajeUSD(t)&&mesFacDe(t)===mesStr);
+  const ahora=items.reduce((s,t)=>s+(t.monto_total||t.monto),0),nuevo=items.reduce((s,t)=>s+Math.round(t.monto_usd*v),0);
+  el.textContent=v>0&&nuevo!==ahora?`Quedaría en ${mxn(nuevo)} (${nuevo>ahora?"+":"-"}${mxn(Math.abs(nuevo-ahora))})`:"";
+}
+async function actualizarDolarViaje(mesStr){
+  const v=parseDolar(document.getElementById("dolar_"+mesStr).value);
+  if(v<300||v>3000){mostrarToast("⚠️ Revisa el valor del dólar");return;}
+  const items=data.filter(t=>esViajeUSD(t)&&mesFacDe(t)===mesStr);
+  if(items.every(t=>t.tipo_cambio===v)){mostrarToast("ℹ️ Ya está con ese valor");return;}
+  const nuevo=items.reduce((s,t)=>s+Math.round(t.monto_usd*v),0);
+  const pagado=mesCerrado(mesStr)||data.some(t=>t.cat==="pago_tc"&&t.tc_mes_pagado===mesStr);
+  if(!confirm(`¿Cambiar el dólar de ${mesLargo(mesStr)} a ${fmtDolar(v)}?\n\n${items.length} gastos pasan a sumar ${mxn(nuevo)}. También se actualiza la parte de Javi.${pagado?"\n\n⚠️ Este mes ya tiene un pago de tarjeta registrado. Ese pago no cambia.":""}`))return;
+  try{
+    const lote=db.batch();
+    items.forEach(t=>loteViaje(lote,colUsuario().doc(t.id),{desc:t.desc,mes_facturacion:mesStr,...camposViaje(t.cat in CATS?t.cat:"viajes_total",t.monto_usd,v)},false));
+    await lote.commit();mostrarToast(`✅ Dólar de ${mesLargo(mesStr)}: ${fmtDolar(v)}`);
+  }catch(err){mostrarToast("❌ Error: "+err.message);}
+}
+/* Gastos cargados en pesos con el US$ escrito en la descripción, p. ej. "NY Target (US$62,95)" */
+function viajesPorOrdenar(){return data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto"&&!t.monto_usd&&RE_USD_DESC.test(t.desc||""));}
+async function ordenarViajes(){
+  const items=viajesPorOrdenar();if(!items.length)return;
+  const leer=t=>parseMontoUSD(t.desc.match(RE_USD_DESC)[1]);
+  const suma={};items.forEach(t=>{const m=mesFacDe(t);suma[m]=suma[m]||{u:0,c:0};suma[m].u+=leer(t);suma[m].c+=t.monto_total||t.monto;});
+  if(!confirm(`¿Pasar ${items.length} gastos a las categorías de viaje?\n\nLos compartidos van a Viajes Total y los tuyos a Viaje Gonzalo. Los montos no cambian.`))return;
+  try{
+    const lote=db.batch();
+    items.forEach(t=>{const m=mesFacDe(t),dolar=Math.round(suma[m].c/suma[m].u*100)/100;const cat=!(t.monto_javi>0)?"viaje_gonzalo":t.monto>0?"viajes_total":"viaje_javi";
+      loteViaje(lote,colUsuario().doc(t.id),{desc:t.desc.replace(RE_USD_DESC,""),mes_facturacion:m,...camposViaje(cat,leer(t),dolar)},false);});
+    await lote.commit();mostrarToast(`✅ ${items.length} gastos ordenados en Viajes`);
+  }catch(err){mostrarToast("❌ Error: "+err.message);}
+}
+function setPeriodoUSD(p){periodoUSD=p;renderTC();}
+function toggleCatUSD(id){catUSDAbierta=catUSDAbierta===id?null:id;renderTC();}
+function renderDolares(){
+  const mesVisto=`${anio}-${String(mes+1).padStart(2,'0')}`;
+  const pasa=t=>(periodoUSD==="todos"||mesFacDe(t)===mesVisto)&&(filtroTarjeta==="todas"||(t.tarjeta||"")===filtroTarjeta);
+  const viajes=data.filter(t=>esViajeUSD(t)&&pasa(t)),otros=data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto_usd"&&pasa(t));
+  const mono="font-family:'DM Mono',monospace;font-weight:700";
+  const suma=(l,f)=>l.reduce((s,t)=>s+f(t),0);
+  const clpDe=t=>t.tipo==="gasto_usd"?(usdAClp(t.monto)||0):(t.monto_total||t.monto),usdDe=t=>t.tipo==="gasto_usd"?t.monto:t.monto_usd;
+  const chip=(p,l)=>`<button onclick="setPeriodoUSD('${p}')" style="padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit;border:1px solid ${periodoUSD===p?"var(--accent)":"var(--border2)"};background:${periodoUSD===p?"var(--accent)":"var(--surface)"};color:${periodoUSD===p?"#fff":"var(--muted)"}">${l}</button>`;
+  let h="";
+  const pend=viajesPorOrdenar();
+  if(pend.length)h+=`<div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:14px;padding:14px 16px"><div style="font-weight:700;font-size:14px;margin-bottom:3px">✈️ ${pend.length} gastos en dólares por ordenar</div><div style="font-size:12px;color:var(--muted);margin-bottom:10px">Están en otras categorías. Pásalos a Viajes para verlos aquí y actualizar el dólar.</div><button class="btn-primary" id="btnOrdenarViajes" onclick="ordenarViajes()" style="width:100%">Pasar a Viajes</button></div>`;
+  h+=`<div style="display:flex;gap:8px;flex-wrap:wrap">${chip("todos","Todos los meses")}${chip("mes",mesLargo(mesVisto))}</div>`;
+  if(!viajes.length&&!otros.length)return h+emptyState("💵","Sin gastos en dólares",periodoUSD==="mes"?"Prueba con Todos los meses":"Agrega uno con US$ y una categoría de viaje");
+  const todos=[...viajes,...otros],g=suma(viajes,t=>t.monto)+suma(otros,clpDe),j=suma(viajes,t=>t.monto_javi||0);
+  h+=`<div style="background:var(--surface);border:1px solid #BFDBFE;border-radius:14px;padding:16px">
+    <div style="font-size:10px;color:var(--blue);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">💵 Total en dólares</div>
+    <div style="${mono};font-size:24px;color:var(--blue2)">${usd(suma(todos,usdDe))}</div>
+    <div style="font-size:12px;color:var(--muted);margin-top:2px">${mxn(g+j)} · ${todos.length} gasto${todos.length===1?"":"s"}</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px">
+      <div style="background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:9px 11px"><div style="font-size:10px;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:3px">Gonzalo</div><div style="${mono};font-size:15px">${mxn(g)}</div></div>
+      <div style="background:#FFF1F6;border:1px solid #FBCFE8;border-radius:10px;padding:9px 11px"><div style="font-size:10px;color:#BE185D;font-weight:700;text-transform:uppercase;margin-bottom:3px">Javi</div><div style="${mono};font-size:15px;color:#BE185D">${mxn(j)}</div></div>
+    </div></div>`;
+  const badge={"50_50":["50%·50%","#EFF6FF","#BFDBFE","#1D4ED8"],javi:["100% Javi","#FFF1F6","#FBCFE8","#BE185D"],gonzalo:["100% Gonzalo","#F5F3FF","#DDD6FE","#6D28D9"]};
+  const grupos=[...CATS_VIAJE.map(id=>({id,...CATS[id],items:viajes.filter(t=>t.cat===id)})),{id:"otros_viaje",label:"Otros con US$",icon:"📦",color:"#6B7280",items:viajes.filter(t=>!CATS_VIAJE.includes(t.cat))},{id:"otros_usd",label:"Otras compras en US$",icon:"💵",color:"#2563EB",regla:"gonzalo",items:otros}].filter(c=>c.items.length||CATS_VIAJE.includes(c.id));
+  h+=grupos.map(c=>{
+    const ab=catUSDAbierta===c.id,b=badge[c.regla];
+    return`<div style="background:var(--surface);border:1px solid ${ab?c.color+"60":"var(--border)"};border-radius:14px;overflow:hidden">
+      <div onclick="toggleCatUSD('${c.id}')" style="display:flex;align-items:center;gap:12px;padding:14px 16px;cursor:pointer">
+        <div style="width:36px;height:36px;border-radius:9px;background:${c.color}22;display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0">${c.icon}</div>
+        <div style="flex:1;min-width:0"><div style="font-weight:700;font-size:14px;margin-bottom:4px">${c.label}</div>${b?`<span style="background:${b[1]};border:1px solid ${b[2]};color:${b[3]};font-size:10px;font-weight:700;padding:2px 7px;border-radius:6px">${b[0]}</span>`:""}</div>
+        <div style="text-align:right;flex-shrink:0"><div style="${mono};font-size:15px;color:var(--blue2)">${usd(suma(c.items,usdDe))}</div><div style="font-size:11px;color:var(--muted)">${mxn(suma(c.items,clpDe))} · ${c.items.length} mov.</div></div>
+        <div style="color:var(--dim);font-size:12px">${ab?"▲":"▼"}</div>
+      </div>
+      ${ab?`<div style="border-top:1px solid var(--border2);background:var(--surface2);padding:10px 12px;display:flex;flex-direction:column;gap:5px">${c.items.length?c.items.slice().sort((a,b)=>b.fecha.localeCompare(a.fecha)||usdDe(b)-usdDe(a)).map(t=>`<div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:9px;background:var(--surface);border:1px solid var(--border)"><div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;overflow-wrap:anywhere">${esc(t.desc)}</div><div style="font-size:11px;color:var(--dim);margin-top:2px">${fechaLocal(t.fecha).toLocaleDateString("es-CL",{day:"numeric",month:"short"})} · factura ${MESES_CORTOS[parseInt(mesFacDe(t).slice(5,7))-1].toLowerCase()}</div></div><div style="text-align:right;flex-shrink:0"><div style="${mono};font-size:13px;color:var(--blue2)">${usd(usdDe(t))}</div><div style="font-size:11px;color:var(--muted)">${mxn(clpDe(t))}</div></div><button class="btn-icon" onclick="abrirModal('${t.id}')">✏️</button><button class="btn-icon" onclick="eliminar('${t.id}')">🗑️</button></div>`).join(""):`<div style="font-size:12px;color:var(--dim);padding:4px">Sin gastos todavía</div>`}</div>`:""}
+    </div>`;}).join("");
+  const meses=[...new Set(data.filter(t=>esViajeUSD(t)&&(periodoUSD==="todos"||mesFacDe(t)===mesVisto)).map(mesFacDe))].sort();
+  if(meses.length)h+=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px">
+    <div style="font-weight:700;font-size:14px">Valor del dólar</div>
+    <div style="font-size:12px;color:var(--muted);margin:3px 0 4px">Al cambiarlo se recalculan los pesos de ese mes, los tuyos y los de Javi.${valorDolar?` Dólar observado hoy: ${fmtDolar(valorDolar)}.`:""}</div>
+    ${meses.map(m=>{const it=data.filter(t=>esViajeUSD(t)&&mesFacDe(t)===m);return`<div style="padding:12px 0 2px;border-top:1px solid var(--border);margin-top:10px"><div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:6px"><span style="font-weight:700">Facturación ${mesLargo(m).toLowerCase()}</span><span style="color:var(--muted)">${usd(suma(it,usdDe))} = ${mxn(suma(it,clpDe))}</span></div>
+      <div style="display:flex;gap:8px"><input id="dolar_${m}" aria-label="Dólar ${mesLargo(m)}" inputmode="decimal" value="${Number(dolarViajeMes(m)).toLocaleString("es-CL",{maximumFractionDigits:2})}" oninput="previewDolar('${m}')" style="flex:1;min-width:0;background:var(--surface2);border:1px solid var(--border2);border-radius:10px;padding:10px 12px;font-family:'DM Mono',monospace;font-size:16px;color:var(--text)"/><button class="btn-primary" id="btnDolar_${m}" onclick="actualizarDolarViaje('${m}')">Actualizar</button></div>
+      <div id="dolarPrev_${m}" style="font-size:12px;color:var(--blue);font-weight:600;margin-top:5px"></div></div>`;}).join("")}
+  </div>`;
+  return h;
 }
 
 /* ── FACTURACIÓN TC AUTOMÁTICA (corte día 23) ── */
@@ -964,7 +1093,7 @@ function renderTC(){
     const rawTotal=items.reduce((s,t)=>s+t.monto,0);
     const catTotal=id==="pago"?-rawTotal:rawTotal;
     return{id,...CATS[id],total:catTotal,rawTotal,items};
-  }).filter(c=>{if(filtroPersonaTC==='javi')return c.items.some(t=>(t.monto_javi||0)>0);return c.rawTotal>0;})
+  }).filter(c=>{if(filtroPersonaTC==='javi')return c.items.some(t=>(t.monto_javi||0)>0);if(filtroPersonaTC==='gonzalo')return c.rawTotal>0;return c.items.some(t=>(t.monto_total||t.monto)>0);})
   .sort((a,b)=>{if(filtroPersonaTC==='javi'){const ja=a.items.reduce((s,t)=>s+(t.monto_javi||0),0);const jb=b.items.reduce((s,t)=>s+(t.monto_javi||0),0);return jb-ja;}if(filtroPersonaTC==='gonzalo')return b.total-a.total;const ba=a.items.reduce((s,t)=>s+(t.monto_total||t.monto),0);const bb=b.items.reduce((s,t)=>s+(t.monto_total||t.monto),0);return bb-ba;});
   const totalFacturado=gmGastos.reduce((s,t)=>s+(t.monto_total||t.monto),0);
   const totalPagos=mesCerrado(mesVistoTC)?totalFacturado:gm.filter(t=>t.cat==='pago').reduce((s,t)=>s+(t.monto_total||t.monto),0);
@@ -1011,7 +1140,9 @@ function renderTC(){
     <div style="display:flex;gap:6px;background:var(--surface2);border-radius:12px;padding:4px;border:1px solid var(--border)">
       <button onclick="setVistaTC('categorias')" style="flex:1;padding:7px;border-radius:9px;border:none;background:${vistaTC==='categorias'?'var(--accent)':'transparent'};color:${vistaTC==='categorias'?'#fff':'var(--muted)'};font-family:inherit;font-size:13px;font-weight:700;cursor:pointer">📊 Por categoría</button>
       <button onclick="setVistaTC('lista')" style="flex:1;padding:7px;border-radius:9px;border:none;background:${vistaTC==='lista'?'var(--accent)':'transparent'};color:${vistaTC==='lista'?'#fff':'var(--muted)'};font-family:inherit;font-size:13px;font-weight:700;cursor:pointer">📋 Lista</button>
+      <button id="btnVistaUSD" onclick="setVistaTC('dolares')" style="flex:1;padding:7px;border-radius:9px;border:none;background:${vistaTC==='dolares'?'var(--accent)':'transparent'};color:${vistaTC==='dolares'?'#fff':'var(--muted)'};font-family:inherit;font-size:13px;font-weight:700;cursor:pointer">💵 Dólares</button>
     </div>`;
+  if(vistaTC==="dolares"){document.getElementById("viewTC").innerHTML=html+renderDolares();return;}
   if(!porCat.length){html+=emptyState("💳","Sin gastos este mes","Agrega tu primer gasto con el botón de arriba");document.getElementById("viewTC").innerHTML=html;return;}
   if(vistaTC==="categorias"){
     html+=porCat.map(c=>{
@@ -1041,7 +1172,7 @@ function renderTC(){
               const fecha=fechaLocal(t.fecha).toLocaleDateString("es-CL",{day:"numeric",month:"short"});
               const tieneJavi=(t.monto_javi||0)>0;const tcRow=TARJETAS[t.tarjeta];
               const tcRowBadge=tcRow?`<span style="background:${tcRow.color}22;border:1px solid ${tcRow.color}60;color:${tcRow.color};font-size:10px;font-weight:700;padding:1px 5px;border-radius:4px">${tcRow.icon} ${tcRow.label}</span>`:'';
-              return`<div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:9px;background:var(--surface);border:1px solid var(--border)"><div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.desc)}</div><div style="font-size:11px;color:var(--dim);margin-top:2px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><span>${fecha}</span>${tcRowBadge}${tieneJavi?`<span style="color:var(--muted)">G:${mxn(t.monto)}</span><span style="color:var(--dim)">J:${mxn(t.monto_javi)}</span>`:''}</div></div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;flex-shrink:0">${mxn(t.monto)}</div><button class="btn-icon" onclick="event.stopPropagation();abrirModal('${t.id}')">✏️</button><button class="btn-icon" onclick="event.stopPropagation();eliminar('${t.id}')">🗑️</button></div>`;
+              return`<div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:9px;background:var(--surface);border:1px solid var(--border)"><div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.desc)}</div><div style="font-size:11px;color:var(--dim);margin-top:2px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><span>${fecha}</span>${esViajeUSD(t)?`<span style="color:var(--blue2);font-weight:700">${usd(t.monto_usd)}</span>`:''}${tcRowBadge}${tieneJavi?`<span style="color:var(--muted)">G:${mxn(t.monto)}</span><span style="color:var(--dim)">J:${mxn(t.monto_javi)}</span>`:''}</div></div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;flex-shrink:0">${mxn(t.monto||t.monto_javi||0)}</div><button class="btn-icon" onclick="event.stopPropagation();abrirModal('${t.id}')">✏️</button><button class="btn-icon" onclick="event.stopPropagation();eliminar('${t.id}')">🗑️</button></div>`;
             }).join("")}
           </div>
         </div>`:''}
@@ -1071,7 +1202,7 @@ function renderDeudaTC(){
     const gastos=data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto"&&t.cat!=="pago"&&(t.tarjeta||"")===deudaTCTarjeta);
     let deuda=0,deudaGonzalo=0,deudaJavi=0,pendienteSinFacturar=0,cuotasFuturas=0;
     gastos.forEach(t=>{
-      const fechaCompra=new Date((t.fecha||"")+"T12:00:00");const montoTotal=t.monto_total||t.monto;const montoCuota=t.monto||montoTotal;const cuotasTotales=montoCuota>0?Math.round(montoTotal/montoCuota):1;let pendiente=0;
+      const fechaCompra=new Date((t.fecha||"")+"T12:00:00");const montoTotal=t.monto_total||t.monto;const montoCuota=t.monto||montoTotal;const cuotasTotales=t.monto_usd?1:montoCuota>0?Math.round(montoTotal/montoCuota):1;let pendiente=0;
       if(fechaCompra>ultimoCierre){pendiente=montoTotal;pendienteSinFacturar+=pendiente;}
       else{const mesesFacturados=(ultimoCierre.getFullYear()-fechaCompra.getFullYear())*12+(ultimoCierre.getMonth()-fechaCompra.getMonth())+1;const cuotasFacturadas=Math.min(cuotasTotales,mesesFacturados);const cuotasRestantes=Math.max(0,cuotasTotales-cuotasFacturadas);pendiente=cuotasRestantes*montoCuota;cuotasFuturas+=pendiente;}
       deuda+=pendiente;const fracJavi=montoTotal>0?(t.monto_javi||0)/montoTotal:0;deudaJavi+=pendiente*fracJavi;deudaGonzalo+=pendiente*(1-fracJavi);
@@ -1199,7 +1330,7 @@ function filaTransaccionTC(t,i){
   const tcBadge=tc?`<span style="background:${tc.color}22;border:1px solid ${tc.color}60;color:${tc.color};font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;margin-left:5px">${tc.icon} ${tc.label}</span>`:'';
   return`<div class="expense-row" style="animation-delay:${i*35}ms">
     <div class="expense-icon" style="background:${c.color}22">${c.icon}</div>
-    <div style="flex:1;min-width:0"><div class="expense-desc">${esc(t.desc)}${tcBadge}</div><div class="expense-meta">${c.label} · ${fecha}${tieneJavi?` · G:${mxn(t.monto)} J:${mxn(t.monto_javi)}`:''}</div></div>
+    <div style="flex:1;min-width:0"><div class="expense-desc">${esc(t.desc)}${tcBadge}</div><div class="expense-meta">${c.label} · ${fecha}${esViajeUSD(t)?` · ${usd(t.monto_usd)}`:''}${tieneJavi?` · G:${mxn(t.monto)} J:${mxn(t.monto_javi)}`:''}</div></div>
     <div class="expense-amount amount-gasto">-${mxn(montoTotal)}</div>
     <div style="display:flex;gap:2px;flex-shrink:0"><button class="btn-icon" onclick="abrirModal('${t.id}')">✏️</button><button class="btn-icon" onclick="eliminar('${t.id}')">🗑️</button></div>
   </div>`;
@@ -1590,6 +1721,7 @@ function abrirModal(id=null){
     document.getElementById("fCuenta").value=t.cuenta;modalTipo=t.tipo;monedaTC=(t.cuenta==="tc"&&t.tipo==="gasto_usd")?"USD":"CLP";
     document.getElementById("fDesc").value=t.desc;
     document.getElementById("fMonto").value=(t.monto_total||t.monto).toLocaleString("es-CL");
+    if(esViajeUSD(t)){monedaTC="USD";document.getElementById("fMonto").value=t.monto_usd.toLocaleString("es-CL",{maximumFractionDigits:2});}
     document.getElementById("fCat").value=t.cat||"otros";
     numCuotas=1;document.getElementById("cuotasNum").textContent="1";
     actualizarModalPorCuenta(t.cuenta);
@@ -1673,8 +1805,10 @@ function actualizarOpcionesCat(cuenta){
 function onCatChange(){
   const cat=document.getElementById("fCat").value,cuenta=document.getElementById("fCuenta").value;
   document.getElementById("fieldHipTipo").style.display=(cuenta==="creditos"&&cat==="credito_hipotecario")?"":"none";
+  actualizarPreviewUSD();
   if(cuenta==="creditos"&&cat==="credito_hipotecario"){mostrarCampoUF(true);cargarValorUF().then(v=>{document.getElementById("valorUFLabel").textContent=v?fmtValorUF(v):"sin dato";});}
   else mostrarCampoUF(false);
+  if(cuenta==="tc")aplicarMoneda();
   if(cuenta==="cc"&&cat==="pago_tc"&&modalTipo==="gasto"){
     document.getElementById("fieldMesPagoTC").style.display="";const hoy=new Date();hoy.setMonth(hoy.getMonth()-1);mesPagoTCAnio=hoy.getFullYear();mesPagoTCMes=hoy.getMonth();renderMesPagoTCGrid();
     if(!document.getElementById("fDesc").value)document.getElementById("fDesc").value="Pago TC";
@@ -1882,11 +2016,12 @@ async function guardar(){
   if((cuenta==="tc"||cuenta==="creditos")&&!mesFac){mostrarToast("⚠️ Selecciona el mes de facturación");return;}
   if(cuenta==="tc"&&monedaTC==="USD"){
     if(cat==="pago"){mostrarToast("⚠️ Los pagos en US$ se registran desde la pestaña Pagos");return;}
+    if(CATS_VIAJE.includes(cat)){await guardarViajeUSD({desc,usdMonto:Math.round(monto*100)/100,fecha,cat,mesFac,tarjeta:document.getElementById("fTarjeta").value});return;}
     const transUSD={fecha,cuenta:"tc",tipo:"gasto_usd",moneda:"USD",cat,tarjeta:document.getElementById("fTarjeta").value,desc,monto:Math.round(monto*100)/100,mes_facturacion:mesFac};
     cerrarModal();
     try{
       if(editandoId){
-        await colUsuario().doc(editandoId).update({...transUSD,monto_javi:firebase.firestore.FieldValue.delete(),monto_total:firebase.firestore.FieldValue.delete()});
+        await colUsuario().doc(editandoId).update({...transUSD,monto_usd:firebase.firestore.FieldValue.delete(),tipo_cambio:firebase.firestore.FieldValue.delete(),monto_javi:firebase.firestore.FieldValue.delete(),monto_total:firebase.firestore.FieldValue.delete()});
         await eliminarSyncJavi(editandoId);
         const ccEspejo=data.find(t=>t.cuenta==="cc"&&t.tc_pago_ref===editandoId);if(ccEspejo)await colUsuario().doc(ccEspejo.id).delete();
         mostrarToast("✅ Compra en US$ actualizada");
@@ -1910,7 +2045,7 @@ async function guardar(){
       const trans={...tranBase,desc,monto:monto_gonzalo,...((cuenta==="tc"||cuenta==="creditos")?{mes_facturacion:mesFac}:{}),...((cuenta==="tc"||cuenta==="creditos"||cuenta==="cc")&&monto_javi_calc>0?{monto_javi:monto_javi_calc,monto_total:monto_total_calc}:{})};
       // Si ya no hay parte de Javi, borrar campos antiguos para que no queden valores desactualizados
       const limpiarJavi=monto_javi_calc>0?{}:{monto_javi:firebase.firestore.FieldValue.delete(),monto_total:firebase.firestore.FieldValue.delete()};
-      await colUsuario().doc(editandoId).update({...trans,...limpiarJavi,...(cuenta==="tc"?{moneda:firebase.firestore.FieldValue.delete()}:{})});await sincronizarConJavi(editandoId,trans,monto_javi_calc);
+      await colUsuario().doc(editandoId).update({...trans,...limpiarJavi,...(cuenta==="tc"?{moneda:firebase.firestore.FieldValue.delete(),monto_usd:firebase.firestore.FieldValue.delete(),tipo_cambio:firebase.firestore.FieldValue.delete()}:{})});await sincronizarConJavi(editandoId,trans,monto_javi_calc);
       if(esPagoTC){const ccEspejo=data.find(t=>t.cuenta==="cc"&&t.tc_pago_ref===editandoId);const transCC={desc:`Pago TC: ${desc}`,monto,fecha,cuenta:"cc",tipo:"gasto",cat:"pago",tc_pago_ref:editandoId};if(ccEspejo)await colUsuario().doc(ccEspejo.id).update(transCC);else await colUsuario().add(transCC);}
       else if(cuenta==="tc"){const ccEspejo=data.find(t=>t.cuenta==="cc"&&t.tc_pago_ref===editandoId);if(ccEspejo)await colUsuario().doc(ccEspejo.id).delete();}
       else if(cuenta==="ahorros"){if(modalTipo!=="ganancia"){const ccEspejo=data.find(t=>t.cuenta==="cc"&&t.ahorro_ref===editandoId);const tipoCC=modalTipo==="deposito"?"gasto":"ingreso";const transCC={desc:modalTipo==="deposito"?`Depósito ahorro: ${desc}`:`Retiro ahorro: ${desc}`,monto,fecha,cuenta:"cc",tipo:tipoCC,cat:null,ahorro_ref:editandoId};if(ccEspejo)await colUsuario().doc(ccEspejo.id).update(transCC);else await colUsuario().add(transCC);}}
