@@ -639,9 +639,49 @@ function actualizarPreviewUSD(){
 }
 function totalUSDDeMes(mesStr,tarjeta){return data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto_usd"&&(t.mes_facturacion||t.fecha.slice(0,7))===mesStr&&(!tarjeta||(t.tarjeta||"")===tarjeta)).reduce((s,t)=>s+(t.monto||0),0);}
 function pagadoUSDDeMes(mesStr,tarjeta){return data.filter(t=>t.cuenta==="tc"&&t.tipo==="pago_usd"&&t.mes_facturacion===mesStr&&(!tarjeta||(t.tarjeta||"")===tarjeta)).reduce((s,t)=>s+(t.monto||0),0);}
+/* ── ESTADO DE PAGO POR TARJETA Y MES ──
+   Separa lo nacional (pesos) de lo internacional (US$, incluidos los viajes) y descuenta los abonos.
+   Los viajes guardan su monto en pesos: al pagar los US$ se dan por pagados esos pesos.
+   "factura_banco" guarda el total nacional que facturó el banco cuando no coincide con la suma. */
+function facturaBanco(tarjeta,mesStr){return data.find(t=>t.cuenta==="tc"&&t.tipo==="factura_banco"&&t.mes_facturacion===mesStr&&t.tarjeta===tarjeta)||null;}
+function estadoTC(mesStr,tarjeta){
+  const suma=(l,f)=>l.reduce((s,t)=>s+f(t),0),clp=t=>t.monto_total||t.monto||0,r2=n=>Math.round(n*100)/100;
+  const gastos=data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto"&&t.cat!=="pago"&&t.cat!=="pago_tc"&&mesFacDe(t)===mesStr&&(t.tarjeta||"visa_singular")===tarjeta);
+  const viajes=gastos.filter(esViajeUSD),nac=gastos.filter(t=>!esViajeUSD(t));
+  const sumaNac=suma(nac,clp),javiNac=suma(nac,t=>t.monto_javi||0),viajeCLP=suma(viajes,clp),javiUSD=suma(viajes,t=>t.monto_javi||0);
+  const viajeUSD=r2(suma(viajes,t=>t.monto_usd)),otrosUSD=r2(totalUSDDeMes(mesStr,tarjeta)),usdTotal=r2(viajeUSD+otrosUSD);
+  const banco=facturaBanco(tarjeta,mesStr),nacional=banco?banco.monto:sumaNac;
+  const cerrado=mesCerrado(mesStr);
+  const regs=data.filter(t=>t.cuenta==="cc"&&t.cat==="pago_tc"&&t.tc_mes_pagado===mesStr&&(!t.tarjeta_pagada||t.tarjeta_pagada===tarjeta));
+  const pagoCompleto=regs.some(t=>!t.solo_nacional); // pagos antiguos: cubrían también los viajes
+  const abonos=suma(data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto"&&t.cat==="pago"&&!t.pago_tc_ref&&mesFacDe(t)===mesStr&&(t.tarjeta||"visa_singular")===tarjeta),clp);
+  const nacPend=cerrado||regs.length?0:Math.max(0,nacional-abonos);
+  const pagosUSD=data.filter(t=>t.cuenta==="tc"&&t.tipo==="pago_usd"&&t.mes_facturacion===mesStr&&(t.tarjeta||"")===tarjeta);
+  const usdPagado=r2(suma(pagosUSD,t=>t.monto||0)),usdPagadoCLP=suma(pagosUSD,t=>t.monto_clp||0);
+  const usdPend=cerrado?0:Math.max(0,r2((pagoCompleto?otrosUSD:usdTotal)-usdPagado));
+  const frac=usdTotal>0?Math.min(1,usdPend/usdTotal):0;
+  const viajePendCLP=pagoCompleto?0:Math.round(viajeCLP*frac),otrosUSDPend=pagoCompleto?usdPend:r2(otrosUSD*frac);
+  return{nacional,sumaNac,javiNac,javiUSD,banco,ajuste:nacional-sumaNac,abonos,nacPend,viajeCLP,usdTotal,usdPagado,usdPagadoCLP,usdPend,viajePendCLP,otrosUSDPend,facturado:nacional+viajeCLP,pendiente:nacPend+viajePendCLP};
+}
+function estadoTCMes(mesStr,tarjeta){
+  const e=Object.keys(TARJETAS).filter(k=>!tarjeta||k===tarjeta).map(k=>estadoTC(mesStr,k)),s=c=>e.reduce((a,x)=>a+x[c],0);
+  return{facturado:s("facturado"),pendiente:s("pendiente"),otrosUSDPend:Math.round(s("otrosUSDPend")*100)/100};
+}
+async function ajustarFacturaBanco(tarjeta,mesStr){
+  const v=TARJETAS[tarjeta],e=estadoTC(mesStr,tarjeta);
+  const resp=prompt(`¿Cuánto facturó el banco en pesos (nacional) por ${v.label} en ${mesLargo(mesStr)}?\n\nPon el total antes de abonos. Suma de tus gastos: ${mxn(e.sumaNac)}\n\nDéjalo vacío para usar la suma de tus gastos.`,e.nacional.toLocaleString("es-CL"));
+  if(resp===null)return;
+  const monto=parseInt(String(resp).replace(/\D/g,""))||0;
+  try{
+    if(!monto||monto===e.sumaNac){if(e.banco)await colUsuario().doc(e.banco.id).delete();mostrarToast("✅ Se usa la suma de tus gastos");return;}
+    const doc={cuenta:"tc",tipo:"factura_banco",cat:"factura_banco",desc:`Facturado banco ${v.label} — ${mesLargo(mesStr)}`,monto,fecha:fechaHoyLocal(),mes_facturacion:mesStr,tarjeta};
+    if(e.banco)await colUsuario().doc(e.banco.id).update(doc);else await colUsuario().add(doc);
+    mostrarToast(`✅ Nacional ${v.label}: ${mxn(monto)}`);
+  }catch(err){mostrarToast("❌ Error: "+err.message);}
+}
 async function pagarTarjetaUSD(tarjeta,mesStr){
   const v=TARJETAS[tarjeta];
-  const pendiente=Math.round((totalUSDDeMes(mesStr,tarjeta)-pagadoUSDDeMes(mesStr,tarjeta))*100)/100;
+  const pendiente=estadoTC(mesStr,tarjeta).usdPend;
   if(pendiente<=0){mostrarToast("✅ Sin saldo en dólares pendiente");return;}
   const mesLbl=MESES[parseInt(mesStr.slice(5,7))-1]+" "+mesStr.slice(0,4);
   if(!confirm(`¿Registrar pago en dólares de ${v.icon} ${v.label}?\n\nMes: ${mesLbl}\nMonto: ${usd(pendiente)}`))return;
@@ -903,18 +943,15 @@ function calcularTotalTCDeMes(mesStr,tarjeta=null){
   const gastos=data.filter(t=>{if(t.cuenta!=="tc"||t.tipo!=="gasto"||t.cat==="pago"||t.cat==="pago_tc")return false;const ref=t.mes_facturacion||t.fecha.slice(0,7);const[a,m]=ref.split('-').map(Number);if(a!==anioTC||m!==mesTC)return false;if(tarjeta&&(t.tarjeta||"")!==tarjeta)return false;return true;});
   return{totalGeneral:gastos.reduce((s,t)=>s+(t.monto_total||t.monto),0),totalGonzalo:gastos.reduce((s,t)=>s+t.monto,0),totalJavi:gastos.reduce((s,t)=>s+(t.monto_javi||0),0)};
 }
-async function pagarTarjetaMes(tarjeta,mesStr,totalGeneral,totalGonzalo,totalJavi){
-  const v=TARJETAS[tarjeta];
-  const confirmar=confirm(`¿Registrar pago de ${v.icon} ${v.label}?\n\nMes: ${MESES[parseInt(mesStr.slice(5,7))-1]} ${mesStr.slice(0,4)}\nTotal: ${mxn(totalGeneral)}\nGonzalo: ${mxn(totalGonzalo)}${totalJavi>0?`\nJavi: ${mxn(totalJavi)}`:''}\n\nSe descuenta de Cuenta Corriente.`);
-  if(!confirmar)return;
-  const hoy=new Date();
-  const fechaHoy=`${hoy.getFullYear()}-${String(hoy.getMonth()+1).padStart(2,'0')}-${String(hoy.getDate()).padStart(2,'0')}`;
+async function pagarTarjetaMes(tarjeta,mesStr){
+  const v=TARJETAS[tarjeta],e=estadoTC(mesStr,tarjeta),monto=e.nacPend;
+  if(monto<=0){mostrarToast("✅ Sin saldo en pesos pendiente");return;}
+  if(!confirm(`¿Registrar pago de ${v.icon} ${v.label} (nacional)?\n\nMes: ${mesLargo(mesStr)}\nMonto: ${mxn(monto)}${e.abonos>0?`\nYa abonado: ${mxn(e.abonos)}`:''}${e.usdPend>0?`\n\nLos ${usd(e.usdPend)} se pagan aparte.`:''}\n\nSe descuenta de Cuenta Corriente.`))return;
+  const fechaHoy=fechaHoyLocal();
   try{
-    // Registro en CC
-    await colUsuario().add({cuenta:"cc",tipo:"gasto",cat:"pago_tc",desc:`Pago ${v.label} — ${MESES[parseInt(mesStr.slice(5,7))-1]} ${mesStr.slice(0,4)}`,monto:totalGeneral,monto_javi:totalJavi,monto_total:totalGeneral,fecha:fechaHoy,tc_mes_pagado:mesStr,tarjeta_pagada:tarjeta});
-    // Registro pago en TC
-    await colUsuario().add({cuenta:"tc",tipo:"gasto",cat:"pago",desc:`Pago ${v.label}`,monto:totalGeneral,fecha:fechaHoy,mes_facturacion:mesStr,tarjeta,pago_tc_ref:true});
-    mostrarToast(`✅ ${v.label} pagada — ${mxn(totalGeneral)} descontado de CC`);
+    const docCC=await colUsuario().add({cuenta:"cc",tipo:"gasto",cat:"pago_tc",desc:`Pago ${v.label} — ${mesLargo(mesStr)}`,monto,monto_total:monto,fecha:fechaHoy,tc_mes_pagado:mesStr,tarjeta_pagada:tarjeta,solo_nacional:true});
+    await colUsuario().add({cuenta:"tc",tipo:"gasto",cat:"pago",desc:`Pago ${v.label}`,monto,fecha:fechaHoy,mes_facturacion:mesStr,tarjeta,pago_tc_ref:true,pago_tc_cc_ref:docCC.id});
+    mostrarToast(`✅ ${v.label} pagada — ${mxn(monto)} descontado de CC`);
   }catch(err){mostrarToast("❌ Error: "+err.message);}
 }
 
@@ -969,11 +1006,10 @@ function renderResumen(){
   const m=mes,a=anio,mesStr=`${a}-${String(m+1).padStart(2,'0')}`;
   const tcM=data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto"&&t.cat!=="pago"&&t.cat!=="pago_tc").filter(t=>{const ref=t.mes_facturacion?t.mes_facturacion+"-01":t.fecha;const d=fechaLocal(ref);return d.getMonth()===m&&d.getFullYear()===a;});
   const tcTotal=tcM.reduce((s,t)=>s+(t.monto_total||t.monto),0),tcGonzalo=tcM.reduce((s,t)=>s+t.monto,0),tcJavi=tcM.reduce((s,t)=>s+(t.monto_javi||0),0);
-  const pagoTCEsteMes=data.find(t=>t.cuenta==="cc"&&t.cat==="pago_tc"&&t.tc_mes_pagado===mesStr)||(mesCerrado(mesStr)?{cierre:true}:null);
-  const pagosParciales=data.filter(t=>t.cuenta==="tc"&&t.cat==="pago").filter(t=>{const ref=t.mes_facturacion||t.fecha.slice(0,7);return ref===mesStr;}).reduce((s,t)=>s+(t.monto_total||t.monto),0);
-  const tcSaldoPendiente=Math.max(0,tcTotal-pagosParciales);
-  const tcParaTotal=pagoTCEsteMes?0:tcSaldoPendiente;
-  const tcGonzaloParaTotal=pagoTCEsteMes?0:tcGonzalo-data.filter(t=>t.cuenta==="tc"&&t.cat==="pago"&&(t.mes_facturacion||t.fecha.slice(0,7))===mesStr).reduce((s,t)=>s+t.monto,0);
+  const estTC=estadoTCMes(mesStr);
+  const pagoTCEsteMes=tcTotal>0&&estTC.pendiente===0;
+  const tcParaTotal=estTC.pendiente;
+  const tcGonzaloParaTotal=pagoTCEsteMes?0:Math.max(0,tcGonzalo-(estTC.facturado-estTC.pendiente));
   const tcJaviParaTotal=pagoTCEsteMes?0:tcJavi;
   const ccM=data.filter(t=>t.cuenta==="cc"&&t.cat!=="pago_javi").filter(t=>{const d=fechaLocal(t.fecha);return d.getMonth()===m&&d.getFullYear()===a;});
   const ccIngresosM=ccM.filter(t=>t.tipo==="ingreso");
@@ -1096,13 +1132,13 @@ function renderTC(){
   }).filter(c=>{if(filtroPersonaTC==='javi')return c.items.some(t=>(t.monto_javi||0)>0);if(filtroPersonaTC==='gonzalo')return c.rawTotal>0;return c.items.some(t=>(t.monto_total||t.monto)>0);})
   .sort((a,b)=>{if(filtroPersonaTC==='javi'){const ja=a.items.reduce((s,t)=>s+(t.monto_javi||0),0);const jb=b.items.reduce((s,t)=>s+(t.monto_javi||0),0);return jb-ja;}if(filtroPersonaTC==='gonzalo')return b.total-a.total;const ba=a.items.reduce((s,t)=>s+(t.monto_total||t.monto),0);const bb=b.items.reduce((s,t)=>s+(t.monto_total||t.monto),0);return bb-ba;});
   const totalFacturado=gmGastos.reduce((s,t)=>s+(t.monto_total||t.monto),0);
-  const totalPagos=mesCerrado(mesVistoTC)?totalFacturado:gm.filter(t=>t.cat==='pago').reduce((s,t)=>s+(t.monto_total||t.monto),0);
-  const saldoPendiente=totalFacturado-totalPagos;
+  const estTC=estadoTCMes(mesVistoTC,filtroTarjeta==="todas"?null:filtroTarjeta);
+  const saldoPendiente=estTC.pendiente,totalPagos=estTC.facturado-saldoPendiente;
   const totalJavi=gmGastos.reduce((s,t)=>s+(t.monto_javi||0),0);
   const mesPostCierre=mesFacDeCuota(MES_CIERRE,1);
   const usdMes=delMes(data.filter(t=>t.cuenta==="tc"&&t.tipo==="gasto_usd")).filter(t=>filtroTarjeta==="todas"||(t.tarjeta||"")===filtroTarjeta).sort((a,b)=>b.fecha.localeCompare(a.fecha));
   const totalUSDMes=usdMes.reduce((s,t)=>s+(t.monto||0),0);
-  const pagadoUSDMes=mesCerrado(mesVistoTC)?totalUSDMes:Math.min(totalUSDMes,pagadoUSDDeMes(mesVistoTC,filtroTarjeta==="todas"?null:filtroTarjeta));
+  const pagadoUSDMes=Math.max(0,totalUSDMes-estTC.otrosUSDPend);
   const htmlUSD=usdMes.length?`<div style="background:var(--surface);border:1px solid #BFDBFE;border-radius:14px;overflow:hidden">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--border)">
         <div style="min-width:0"><div style="font-size:10px;color:var(--blue);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">💵 Compras en dólares</div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:20px;color:var(--blue2);overflow-wrap:anywhere">${usd(totalUSDMes)}</div><div style="font-size:11px;color:var(--dim);margin-top:2px">${usdMes.length} mov. · Pagado ${usd(pagadoUSDMes)} · Pendiente ${usd(Math.max(0,totalUSDMes-pagadoUSDMes))}</div>${valorDolar?`<div style="font-size:11px;color:var(--blue);margin-top:2px;font-weight:600">Pendiente ≈ ${mxn(usdAClp(Math.max(0,totalUSDMes-pagadoUSDMes)))} · dólar hoy ${fmtDolar(valorDolar)}</div>`:""}</div>
@@ -1131,12 +1167,12 @@ function renderTC(){
     ${(filtroTarjeta==='todas'||filtroTarjeta==='visa_singular')?`<div style="background:var(--surface);border:1px solid #BFDBFE;border-radius:14px;padding:14px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px">
       <div>
         <div style="font-size:10px;color:#3B82F6;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">💳 Visa Singular — Consumido pendiente</div>
-        <div style="font-family:'DM Mono',monospace;font-weight:700;font-size:20px;color:#1D4ED8">${mxn(data.filter(t=>t.cuenta==='tc'&&t.tipo==='gasto'&&t.cat!=='pago'&&(t.tarjeta||'visa_singular')==='visa_singular'&&(t.mes_facturacion||t.fecha.slice(0,7))>MES_CIERRE).reduce((s,t)=>s+(t.monto_total||t.monto),0)-data.filter(t=>t.cuenta==='tc'&&t.cat==='pago'&&(t.tarjeta||'visa_singular')==='visa_singular'&&(t.mes_facturacion||t.fecha.slice(0,7))>MES_CIERRE).reduce((s,t)=>s+(t.monto_total||t.monto),0))}</div>
+        <div style="font-family:'DM Mono',monospace;font-weight:700;font-size:20px;color:#1D4ED8">${mxn([...new Set(data.filter(t=>t.cuenta==='tc'&&t.tipo==='gasto').map(mesFacDe))].filter(m=>m>MES_CIERRE).reduce((s,m)=>s+estadoTC(m,'visa_singular').pendiente,0))}</div>
         <div style="font-size:11px;color:var(--dim);margin-top:2px">Desde ${MESES[parseInt(mesPostCierre.slice(5,7))-1].toLowerCase()} ${mesPostCierre.slice(0,4)} · ${MESES[parseInt(MES_CIERRE.slice(5,7))-1].toLowerCase()} y anteriores pagados</div>
       </div>
       <div style="font-size:32px">💳</div>
     </div>`:''}
-    ${totalFacturado>0?`<div class="grid-auto" style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px"><div><div style="font-size:10px;color:var(--muted);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">Total facturado</div><div class="mono" style="font-family:'DM Mono',monospace;font-weight:700;font-size:15px">${mxn(totalFacturado)}</div></div><div><div style="font-size:10px;color:var(--green);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">Pagos realizados</div><div class="mono" style="font-family:'DM Mono',monospace;font-weight:700;font-size:15px;color:var(--green)">${mxn(totalPagos)}</div></div><div><div style="font-size:10px;color:${saldoPendiente>0?'var(--red)':'var(--green)'};font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">Saldo pendiente</div><div class="mono" style="font-family:'DM Mono',monospace;font-weight:700;font-size:15px;color:${saldoPendiente>0?'var(--red)':'var(--green)'}">${mxn(saldoPendiente)}</div></div></div><div style="background:var(--surface2);border-radius:6px;height:6px;overflow:hidden"><div style="height:6px;border-radius:6px;background:linear-gradient(90deg,var(--green),#059669);width:${totalFacturado>0?Math.min(totalPagos/totalFacturado*100,100).toFixed(1):0}%;transition:width .6s ease"></div></div>`:''}
+    ${totalFacturado>0?`<div class="grid-auto" style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px"><div><div style="font-size:10px;color:var(--muted);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">Total facturado</div><div class="mono" style="font-family:'DM Mono',monospace;font-weight:700;font-size:15px">${mxn(estTC.facturado)}</div></div><div><div style="font-size:10px;color:var(--green);font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">Pagos realizados</div><div class="mono" style="font-family:'DM Mono',monospace;font-weight:700;font-size:15px;color:var(--green)">${mxn(totalPagos)}</div></div><div><div style="font-size:10px;color:${saldoPendiente>0?'var(--red)':'var(--green)'};font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">Saldo pendiente</div><div class="mono" style="font-family:'DM Mono',monospace;font-weight:700;font-size:15px;color:${saldoPendiente>0?'var(--red)':'var(--green)'}">${mxn(saldoPendiente)}</div></div></div><div style="background:var(--surface2);border-radius:6px;height:6px;overflow:hidden"><div style="height:6px;border-radius:6px;background:linear-gradient(90deg,var(--green),#059669);width:${totalFacturado>0?Math.min(totalPagos/totalFacturado*100,100).toFixed(1):0}%;transition:width .6s ease"></div></div>`:''}
     <div style="display:flex;gap:6px;background:var(--surface2);border-radius:12px;padding:4px;border:1px solid var(--border)">
       <button onclick="setVistaTC('categorias')" style="flex:1;padding:7px;border-radius:9px;border:none;background:${vistaTC==='categorias'?'var(--accent)':'transparent'};color:${vistaTC==='categorias'?'#fff':'var(--muted)'};font-family:inherit;font-size:13px;font-weight:700;cursor:pointer">📊 Por categoría</button>
       <button onclick="setVistaTC('lista')" style="flex:1;padding:7px;border-radius:9px;border:none;background:${vistaTC==='lista'?'var(--accent)':'transparent'};color:${vistaTC==='lista'?'#fff':'var(--muted)'};font-family:inherit;font-size:13px;font-weight:700;cursor:pointer">📋 Lista</button>
@@ -1208,7 +1244,7 @@ function renderDeudaTC(){
       deuda+=pendiente;const fracJavi=montoTotal>0?(t.monto_javi||0)/montoTotal:0;deudaJavi+=pendiente*fracJavi;deudaGonzalo+=pendiente*(1-fracJavi);
     });
     // Verificar si ya pagó esta tarjeta este mes (o si el mes está cerrado)
-    const yaPageTC=data.find(t=>t.cuenta==="cc"&&t.cat==="pago_tc"&&t.tc_mes_pagado===mesVisto&&t.tarjeta_pagada===deudaTCTarjeta)||mesCerrado(mesVisto);
+    const eTC=estadoTC(mesVisto,deudaTCTarjeta),yaPageTC=eTC.nacPend===0;
     const {totalGeneral,totalGonzalo,totalJavi}=calcularTotalTCDeMes(mesVisto,deudaTCTarjeta);
     const v=TARJETAS[deudaTCTarjeta];
     inner=`<div style="padding:14px 16px;border-top:1px solid var(--border2)">
@@ -1229,8 +1265,8 @@ function renderDeudaTC(){
             <div style="font-size:11px;color:var(--dim);margin-top:2px">G: ${mxn(totalGonzalo)}${totalJavi>0?` · J: ${mxn(totalJavi)}`:''}</div>
           </div>
           ${yaPageTC
-            ?`<div style="padding:8px 14px;border-radius:10px;font-size:12px;font-weight:700;border:1px solid #BBF7D0;background:#F0FDF4;color:#15803D">✅ Pagada este mes</div>`
-            :`<button onclick="pagarTarjetaMes('${deudaTCTarjeta}','${mesVisto}',${totalGeneral},${totalGonzalo},${totalJavi})" style="padding:9px 16px;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer;border:1px solid ${v.color}60;background:${v.color}18;color:${v.color};font-family:inherit">⚡ Pagar ${v.icon} ${v.label}</button>`
+            ?`<div style="padding:8px 14px;border-radius:10px;font-size:12px;font-weight:700;border:1px solid #BBF7D0;background:#F0FDF4;color:#15803D">✅ ${eTC.usdPend>0?"Pesos pagados":"Pagada este mes"}</div>`
+            :`<button onclick="pagarTarjetaMes('${deudaTCTarjeta}','${mesVisto}')" style="padding:9px 16px;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer;border:1px solid ${v.color}60;background:${v.color}18;color:${v.color};font-family:inherit">⚡ Pagar ${v.icon} ${mxn(eTC.nacPend)}</button>`
           }
         </div>
       </div>`:''}
@@ -2185,7 +2221,8 @@ async function cargarValorDolar(){
 }
 function fmtDolar(v){return"$"+Number(v).toLocaleString("es-CL",{minimumFractionDigits:2,maximumFractionDigits:2});}
 function usdAClp(n){return valorDolar?Math.round((n||0)*valorDolar):null;}
-function usdPendienteMes(mesStr,tarjeta){if(mesCerrado(mesStr))return 0;return Math.max(0,Math.round((totalUSDDeMes(mesStr,tarjeta)-pagadoUSDDeMes(mesStr,tarjeta))*100)/100);}
+/* US$ pendientes fuera de los viajes (los viajes ya están contados en pesos) */
+function usdPendienteMes(mesStr,tarjeta){return estadoTCMes(mesStr,tarjeta).otrosUSDPend;}
 function refrescarUF(){const aUF=valorUF,aUSD=valorDolar;Promise.all([cargarValorUF(),cargarValorDolar()]).then(([u,d])=>{if(currentUser&&((u&&u!==aUF)||(d&&d!==aUSD)))render();});}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&currentUser)refrescarUF();});
 function mostrarCampoUF(mostrar){document.getElementById("fieldUF").style.display=mostrar?"":"none";document.getElementById("labelMonto").textContent=mostrar?"Monto (CLP, calculado)":"Monto (CLP)";if(!mostrar){document.getElementById("fMontoUF").value="";document.getElementById("ufPreviewCLP").textContent="";}}
@@ -2379,35 +2416,36 @@ function renderPagos(){
     </div>
     <div style="padding:12px;display:flex;flex-direction:column;gap:8px">`;
   Object.entries(TARJETAS).filter(([k])=>k!=="cc").forEach(([k,v])=>{
-    const{totalGeneral,totalGonzalo,totalJavi}=calcularTotalTCDeMes(mesVisto,k);
-    const regTC=data.find(t=>t.cuenta==="cc"&&t.cat==="pago_tc"&&t.tc_mes_pagado===mesVisto&&t.tarjeta_pagada===k);
-    const yaPageTC=regTC||(mesCerrado(mesVisto)&&totalGeneral>0);
-    const usdT=totalUSDDeMes(mesVisto,k),usdPag=pagadoUSDDeMes(mesVisto,k);
-    const usdPend=mesCerrado(mesVisto)?0:Math.max(0,Math.round((usdT-usdPag)*100)/100);
-    const hayCLP=totalGeneral>0||!!regTC,hayUSD=usdT>0||usdPag>0;
+    const e=estadoTC(mesVisto,k),hayCLP=e.nacional>0,hayUSD=e.usdTotal>0||e.usdPagado>0;
     if(!hayCLP&&!hayUSD)return;
-    const todoPagado=(!hayCLP||yaPageTC)&&(!hayUSD||usdPend===0);
+    const nacOk=e.nacPend===0,usdOk=e.usdPend===0,todoPagado=nacOk&&usdOk;
+    const lbl=(c,t)=>`<div style="font-size:10px;color:${c};font-weight:700;letter-spacing:.06em;text-transform:uppercase">${t}</div>`;
+    const num=(c,t)=>`<div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;color:${c};margin-top:2px">${t}</div>`;
+    const sub=t=>`<div style="font-size:11px;color:var(--dim);margin-top:1px">${t}</div>`;
+    const ok='<div style="font-size:11px;font-weight:700;color:#15803D;white-space:nowrap">✅ Pagada</div>';
+    const btn=(f,c,t)=>`<button onclick="${f}('${k}','${mesVisto}')" style="flex-shrink:0;padding:8px 14px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid ${c}60;background:${c}18;color:${c};font-family:inherit;white-space:nowrap">${t}</button>`;
     html+=`<div style="padding:12px 14px;background:var(--surface2);border-radius:12px;border:1px solid ${todoPagado?'#BBF7D0':'var(--border)'};display:flex;flex-direction:column;gap:10px">
       <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px">${v.icon} ${v.label}</div>
       ${hayCLP?`<div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
         <div style="min-width:0">
-          <div style="font-size:10px;color:var(--muted);font-weight:700;letter-spacing:.06em;text-transform:uppercase">🇨🇱 Pesos (CLP)</div>
-          <div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;margin-top:2px">${mxn(totalGeneral)}</div>
-          ${totalJavi>0?`<div style="font-size:11px;color:var(--dim);margin-top:1px">J: ${mxn(totalJavi)}</div>`:''}
+          ${lbl('var(--muted)','🇨🇱 Nacional (CLP)')}
+          ${num('var(--text)',mxn(nacOk?e.nacional:e.nacPend))}
+          ${!nacOk&&e.abonos>0?sub(`Facturado ${mxn(e.nacional)} · Abonado ${mxn(e.abonos)}`):''}
+          ${e.javiNac>0?sub(`J: ${mxn(e.javiNac)}`):''}
+          ${mesCerrado(mesVisto)||nacOk?'':`<button onclick="ajustarFacturaBanco('${k}','${mesVisto}')" style="margin-top:4px;padding:0;border:none;background:none;color:var(--blue);font-family:inherit;font-size:11px;font-weight:600;cursor:pointer;text-align:left">✏️ ${e.banco?`Según banco (tus gastos suman ${mxn(e.sumaNac)})`:'Ajustar al banco'}</button>`}
         </div>
-        ${yaPageTC
-          ?`<div style="font-size:11px;font-weight:700;color:#15803D;white-space:nowrap">✅ Pagada</div>`
-          :(totalGeneral>0?`<button onclick="pagarTarjetaMes('${k}','${mesVisto}',${totalGeneral},${totalGonzalo},${totalJavi})" style="flex-shrink:0;padding:8px 14px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid ${v.color}60;background:${v.color}18;color:${v.color};font-family:inherit;white-space:nowrap">⚡ Pagar CLP</button>`:'')}
+        ${nacOk?ok:btn('pagarTarjetaMes',v.color,'⚡ Pagar CLP')}
       </div>`:''}
       ${hayUSD?`<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;${hayCLP?'border-top:1px dashed var(--border2);padding-top:10px':''}">
         <div style="min-width:0">
-          <div style="font-size:10px;color:var(--blue);font-weight:700;letter-spacing:.06em;text-transform:uppercase">💵 Dólares (US$)</div>
-          <div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;color:var(--blue2);margin-top:2px">${usd(usdT)}</div>
-          ${usdPag>0&&usdPend>0?`<div style="font-size:11px;color:var(--dim);margin-top:1px">Pagado ${usd(usdPag)} · Pendiente ${usd(usdPend)}</div>`:''}${usdPend>0&&valorDolar?`<div style="font-size:11px;color:var(--blue);margin-top:1px;font-weight:600">≈ ${mxn(usdAClp(usdPend))} (dólar ${fmtDolar(valorDolar)})</div>`:''}
+          ${lbl('var(--blue)','💵 Internacional (US$)')}
+          ${num('var(--blue2)',usd(e.usdTotal))}
+          ${e.usdPagado>0&&!usdOk?sub(`Pagado ${usd(e.usdPagado)} · Pendiente ${usd(e.usdPend)}`):''}
+          ${usdOk&&e.usdPagadoCLP>0?sub(`Pagaste ${mxn(e.usdPagadoCLP)}`):''}
+          ${e.javiUSD>0?sub(`J: ${mxn(e.javiUSD)}`):''}
+          ${!usdOk&&valorDolar?`<div style="font-size:11px;color:var(--blue);margin-top:1px;font-weight:600">≈ ${mxn(usdAClp(e.usdPend))} (dólar ${fmtDolar(valorDolar)})</div>`:''}
         </div>
-        ${usdPend===0
-          ?`<div style="display:flex;align-items:center;gap:6px;flex-shrink:0"><div style="font-size:11px;font-weight:700;color:#15803D;white-space:nowrap">✅ Pagada</div>${usdPag>0?`<button onclick="deshacerPagoUSD('${k}','${mesVisto}')" title="Deshacer pago en dólares" style="padding:5px 8px;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer;border:1px solid var(--border2);background:transparent;color:var(--muted);font-family:inherit;white-space:nowrap">↩️</button>`:''}</div>`
-          :`<button onclick="pagarTarjetaUSD('${k}','${mesVisto}')" style="flex-shrink:0;padding:8px 14px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid #2563EB60;background:#2563EB18;color:var(--blue2);font-family:inherit;white-space:nowrap">⚡ Pagar US$</button>`}
+        ${usdOk?`<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">${ok}${e.usdPagado>0?`<button onclick="deshacerPagoUSD('${k}','${mesVisto}')" title="Deshacer pago en dólares" style="padding:5px 8px;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer;border:1px solid var(--border2);background:transparent;color:var(--muted);font-family:inherit;white-space:nowrap">↩️</button>`:''}</div>`:btn('pagarTarjetaUSD','#2563EB','⚡ Pagar US$')}
       </div>`:''}
     </div>`;
   });
