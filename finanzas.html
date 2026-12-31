@@ -312,6 +312,7 @@ body{background:var(--bg);color:var(--text);font-family:'DM Sans',sans-serif;min
         <option value="renta_plus">📈 Renta Plus</option>
         <option value="racional">🧠 Racional</option>
         <option value="mercado_pago">💙 Mercado Pago</option>
+        <option value="cripto">🪙 Cripto</option>
       </select>
     </div>
     <div class="field" id="fieldTipo" style="display:none">
@@ -596,7 +597,7 @@ const MESES_CORTOS=["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct",
 let data=[],dataCompartidoJavi=[],mes=new Date().getMonth(),anio=new Date().getFullYear();
 let tabActual="resumen",filtroTC="todas",filtroCC="todas",filtroPersonaTC="todas",filtroTarjeta="todas",filtroAhorro="todas",filtroCredito="todas";
 const TARJETAS={visa_singular:{label:"Visa Singular",icon:"💳",color:"#3B82F6"},visa_signature:{label:"Visa Signature",icon:"💎",color:"#8B5CF6"},cencosud:{label:"Cencosud",icon:"🏪",color:"#10B981"},cc:{label:"Cta. Corriente",icon:"🏦",color:"#F59E0B"}};
-const CUENTAS_AHORRO={renta_plus:{label:"Renta Plus",icon:"📈",color:"#F59E0B"},racional:{label:"Racional",icon:"🧠",color:"#8B5CF6"},mercado_pago:{label:"Mercado Pago",icon:"💙",color:"#3B82F6"}};
+const CUENTAS_AHORRO={renta_plus:{label:"Renta Plus",icon:"📈",color:"#F59E0B"},racional:{label:"Racional",icon:"🧠",color:"#8B5CF6"},mercado_pago:{label:"Mercado Pago",icon:"💙",color:"#3B82F6"},cripto:{label:"Cripto",icon:"🪙",color:"#F97316"}};
 let vistaTC="categorias",catExpandida=null,catExpandidaCredito=null;
 let editandoId=null,modalTipo="gasto",toastTimer=null;
 let numCuotas=1,mesFacAnio=new Date().getFullYear(),mesFacMes=new Date().getMonth();
@@ -1314,7 +1315,7 @@ function renderAhorros(){
   const saldoTotal=hastaHoy.reduce((s,t)=>t.tipo==="deposito"||t.tipo==="ganancia"?s+t.monto:t.tipo==="retiro"?s-t.monto:s,0);
   const gm=delMes(todos);
   const saldosPorCuenta=Object.entries(CUENTAS_AHORRO).map(([k,v])=>{const s=hastaHoy.filter(t=>(t.cuenta_ahorro||"renta_plus")===k).reduce((acc,t)=>t.tipo==="deposito"||t.tipo==="ganancia"?acc+t.monto:t.tipo==="retiro"?acc-t.monto:acc,0);return{k,v,s};});
-  const cuentasHtml=`<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">${saldosPorCuenta.map(({k,v,s})=>`<div onclick="setFiltroAhorro('${k}')" style="background:${filtroAhorro===k?v.color+"22":"var(--surface2)"};border:1px solid ${filtroAhorro===k?v.color:"var(--border2)"};border-radius:12px;padding:12px;cursor:pointer;min-width:0"><div style="font-size:16px;margin-bottom:4px">${v.icon}</div><div style="font-size:9px;color:${filtroAhorro===k?v.color:"var(--muted)"};font-weight:700;text-transform:uppercase;margin-bottom:4px;overflow-wrap:anywhere">${v.label}</div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;color:${filtroAhorro===k?v.color:"var(--text)"};overflow-wrap:anywhere">${mxn(s)}</div></div>`).join("")}</div>`;
+  const cuentasHtml=`<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px">${saldosPorCuenta.map(({k,v,s})=>`<div onclick="setFiltroAhorro('${k}')" style="background:${filtroAhorro===k?v.color+"22":"var(--surface2)"};border:1px solid ${filtroAhorro===k?v.color:"var(--border2)"};border-radius:12px;padding:12px;cursor:pointer;min-width:0"><div style="font-size:16px;margin-bottom:4px">${v.icon}</div><div style="font-size:9px;color:${filtroAhorro===k?v.color:"var(--muted)"};font-weight:700;text-transform:uppercase;margin-bottom:4px;overflow-wrap:anywhere">${v.label}</div><div style="font-family:'DM Mono',monospace;font-weight:700;font-size:13px;color:${filtroAhorro===k?v.color:"var(--text)"};overflow-wrap:anywhere">${mxn(s)}</div></div>`).join("")}</div>`;
   let gmFiltrado=filtroAhorro==="todas"?gm:gm.filter(t=>(t.cuenta_ahorro||"renta_plus")===filtroAhorro);
   const depositos=gmFiltrado.filter(t=>t.tipo==="deposito").reduce((s,t)=>s+t.monto,0);
   const retiros=gmFiltrado.filter(t=>t.tipo==="retiro").reduce((s,t)=>s+t.monto,0);
