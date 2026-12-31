@@ -583,6 +583,9 @@ const SALDO_INICIAL_CC=59737;
    El fijo de gastos (120.000) cubre luz, agua, gas, internet y gastos comunes de depto y oficina.
    Por eso esas categorías, aunque se paguen con TC o CC, son 100% Gonzalo. */
 const JAVI_GASTOS_FIJOS_MES=120000;
+/* Arriendo de la oficina: cada valor rige desde el mes indicado */
+const ARRIENDO_OFICINA=[{desde:"2027-01",monto:617140},{desde:"0000-00",monto:590000}];
+function arriendoOficinaMes(mesStr){return ARRIENDO_OFICINA.find(a=>mesStr>=a.desde).monto;}
 /* Dividendos: se calculan con la UF del día (cuota en UF × valor UF). Respaldo en CLP si no hay dato en UF. */
 const DIV_CLP_DEFAULT={depto:748000,oficina:593000};
 const CATS_CUBIERTAS_FIJO_JAVI=["gastos_comunes_depto","gastos_comunes_oficina","gastos_depto"];
@@ -2236,6 +2239,7 @@ function renderGastosFijos(){
   var mesLabel=MESES[mes]+" "+anio;
   var now=new Date();
   var esMesActual=mesStr===(now.getFullYear()+"-"+String(now.getMonth()+1).padStart(2,"0"));
+  var arriendoMes=arriendoOficinaMes(mesStr);
   var TOTAL_BASICOS=290000; // GC Depto + GC Oficina + Internet + Gas + Luz + Agua (referencial)
   var divDep=dividendoMes("depto",mesStr),divOf=dividendoMes("oficina",mesStr),jDep=javiDivMes("depto",mesStr),jOf=javiDivMes("oficina",mesStr);
   var notaUF=function(tipo){var u=ufHip(tipo);return u&&valorUF?("Gonzalo 50% &middot; Javi 50% &middot; "+fmtUF(u)+" × "+fmtValorUF(valorUF)):null;};
@@ -2243,7 +2247,7 @@ function renderGastosFijos(){
     {label:"Dividendo Depto",icon:"🏠",total:divDep,javi:jDep,gonzalo:divDep-jDep,pct_j:"50%",pct_g:"50%",nota:notaUF("depto"),es_ingreso:false},
     {label:"Dividendo Oficina",icon:"🏢",total:divOf,javi:jOf,gonzalo:divOf-jOf,pct_j:"50%",pct_g:"50%",nota:notaUF("oficina"),es_ingreso:false},
     {label:"Gastos básicos y comunes",icon:"💡",total:TOTAL_BASICOS,javi:JAVI_GASTOS_FIJOS_MES,gonzalo:TOTAL_BASICOS-JAVI_GASTOS_FIJOS_MES,nota:"GC Depto · GC Oficina · Internet · Gas · Luz · Agua — Javi aporta un fijo, el resto lo pagas tú",es_ingreso:false},
-    {label:"Arriendo recibido (resta)",icon:"💰",total:-590000,javi:-295000,gonzalo:-295000,pct_j:"50%",pct_g:"50%",es_ingreso:true},
+    {label:"Arriendo recibido (resta)",icon:"💰",total:-arriendoMes,javi:-arriendoMes/2,gonzalo:-arriendoMes/2,pct_j:"50%",pct_g:"50%",es_ingreso:true},
   ];
   var totalJavi=ITEMS.reduce(function(s,i){return s+i.javi;},0);
   var totalGonzalo=ITEMS.reduce(function(s,i){return s+i.gonzalo;},0);
@@ -2388,8 +2392,8 @@ async function registrarArriendoOficina(e){
   var mesStr=anio+"-"+String(mes+1).padStart(2,"0");
   var hoy=new Date();
   var fechaHoy=hoy.getFullYear()+"-"+String(hoy.getMonth()+1).padStart(2,"0")+"-"+String(hoy.getDate()).padStart(2,"0");
-  var montoTotal=590000;
-  var mitad=295000;
+  var montoTotal=arriendoOficinaMes(mesStr);
+  var mitad=montoTotal/2;
   var yaMes=data.find(function(t){return t.cuenta==="creditos"&&t.cat==="arriendo_oficina"&&(t.mes_facturacion||t.fecha.slice(0,7))===mesStr;});
   if(yaMes){mostrarToast("Arriendo ya registrado este mes");return;}
   try{
@@ -2507,12 +2511,12 @@ function renderPagos(){
   html+=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:16px;overflow:hidden">
     <div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px">
       <div style="width:34px;height:34px;border-radius:9px;background:#10B98122;display:flex;align-items:center;justify-content:center;font-size:18px">🏢</div>
-      <div><div style="font-weight:700;font-size:15px">Arriendo Oficina</div><div style="font-size:11px;color:var(--dim)">$590.000 total · 50% cada uno</div></div>
+      <div><div style="font-weight:700;font-size:15px">Arriendo Oficina</div><div style="font-size:11px;color:var(--dim)">${mxn(arriendoOficinaMes(mesVisto))} total · 50% cada uno</div></div>
     </div>
     <div style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px">
       <div>
         <div style="font-size:13px;font-weight:600;color:${arriendoYaRegistrado?"var(--green)":"var(--text)"}">${arriendoYaRegistrado?"✅ Registrado este mes":"⏳ Pendiente de registrar"}</div>
-        <div style="font-size:11px;color:var(--dim);margin-top:2px">${arriendoYaRegistrado?"Resta $295.000 a cada uno":"Cuando llegue el pago, regístralo"}</div>
+        <div style="font-size:11px;color:var(--dim);margin-top:2px">${arriendoYaRegistrado?`Resta ${mxn(arriendoMesP.reduce((s,t)=>s+(t.monto_javi||0),0))} a cada uno`:"Cuando llegue el pago, regístralo"}</div>
       </div>
       ${!arriendoYaRegistrado?`<button onclick="registrarArriendoOficina(event)" style="flex-shrink:0;padding:8px 14px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid #10B98160;background:#10B98118;color:#059669;font-family:inherit;white-space:nowrap">💰 Registrar pago</button>`:""}
     </div>
